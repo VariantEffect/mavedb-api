@@ -24,7 +24,7 @@ Or add `mavedb` to your Python project's dependencies.
 
 ### Prerequisites
 
-- Python 3.11 or later
+- Python 3.11 or 3.12 (the versions CI tests)
 - PIP
 - [Poetry](https://python-poetry.org/) for building and publishing distributions. For details on installing poetry, consult its [documentation](https://python-poetry.org/docs/#installation).
 
@@ -46,8 +46,21 @@ poetry publish -r pypi -u <username> -p <password>
 
 To build and publish the package in one go, just pass the `--build` flag to the publish command.
 
-For use as a server, this distribution includes an optional set of dependencies, which are only invoked if the package
-is installed with `poetry install mavedb --extras server`.
+For use as a server, this distribution includes an optional set of dependencies, which are only installed with
+`poetry install --extras server`.
+
+### Development setup
+
+Once per clone:
+
+```
+poetry install --with dev --extras server
+poetry run pre-commit install
+git config blame.ignoreRevsFile .git-blame-ignore-revs
+```
+
+The pre-commit hooks run Ruff's linter and formatter. The `git config` line makes `git blame` skip formatting-only
+commits. Check and test commands are in [AGENTS.md](AGENTS.md).
 
 ### Running a local version of the API server
 
@@ -67,9 +80,10 @@ To stop the application when it is running as a daemon, run
 docker-compose -f docker-compose-local.yml down
 ```
 
-`docker-compose-local.yml` configures four containers: one for the API server, one for the PostgreSQL database, one for the
-worker node and one for the Redis cache which acts as the job queue for the worker node. The worker node stores data in a Docker
-volume named `mavedb-redis` and the database stores data in a Docker volume named `mavedb-data`. Both these volumes will persist
+`docker-compose-local.yml` configures five containers: one for the API server, one for the PostgreSQL 15 database, two worker
+nodes and one for the Redis cache which acts as the job queue for the workers. The fast worker runs only pipeline starts and
+variant creation, on its own queue, so new score sets get variants while mapping jobs occupy the main worker. The worker node stores data in a Docker
+volume named `mavedb-redis` and the database stores data in a Docker volume named `mavedb-data-15`. Both these volumes will persist
 after running `docker-compose down`.
 
 **Notes**
@@ -87,6 +101,21 @@ after running `docker-compose down`.
 
     The database username and password should be edited for production deployments. `NCBI_API_KEY` will be removed in
     the future. **TODO** Move these to an .env file.
+
+2. Optional database and CSV export tuning variables. Times are in seconds, and setting a timeout or `CSV_BUILD_SLOTS`
+   to `0` disables it. All of them apply only to the API server; the worker, scripts and migrations run without them.
+
+    | Variable | Default | Purpose |
+    |---|---|---|
+    | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | 5 / 10 | Persistent and burst connections per process |
+    | `DB_POOL_TIMEOUT` | 10 | Longest wait for a free pooled connection before the request returns 503 |
+    | `DB_STATEMENT_TIMEOUT_SECONDS` | 30 | Longest single statement before the request returns 503 |
+    | `DB_CSV_STATEMENT_TIMEOUT_SECONDS` | 45 | The same limit for the score set CSV routes |
+    | `DB_LOCK_TIMEOUT_SECONDS` | 5 | Longest wait for a row or table lock before the request returns 503 |
+    | `DB_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS` | 60 | Longest idle gap inside an open transaction before Postgres ends the session |
+    | `DB_SLOW_STATEMENT_SECONDS` | 5 | Statements slower than this are logged with their route |
+    | `CSV_BUILD_SLOTS` | 2 | Score set CSV builds of `CSV_BUILD_MIN_ROWS` or more rows each process runs at once |
+    | `CSV_BUILD_MIN_ROWS` | 10000 | Smaller builds skip the cap. A large build waits up to 10s for a slot, then returns 503 with `Retry-After` |
 
 ### Running the API server in Docker for development
 

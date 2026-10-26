@@ -64,6 +64,7 @@ from mavedb.worker.lib.managers.exceptions import (
 )
 from mavedb.worker.lib.managers.utils import (
     arq_job_id,
+    arq_queue_name,
     construct_bulk_cancellation_result,
     job_dependency_is_met,
     job_should_be_skipped_due_to_unfulfillable_dependency,
@@ -1245,7 +1246,7 @@ class PipelineManager(BaseManager):
 
             # Ensure finished_at is set/cleared appropriately
             if new_status in TERMINAL_PIPELINE_STATUSES:
-                pipeline.finished_at = datetime.now()
+                pipeline.finished_at = datetime.now(timezone.utc)
             else:
                 pipeline.finished_at = None
 
@@ -1253,7 +1254,7 @@ class PipelineManager(BaseManager):
             if new_status == PipelineStatus.CREATED:
                 pipeline.started_at = None
             elif new_status == PipelineStatus.RUNNING and pipeline.started_at is None:
-                pipeline.started_at = datetime.now()
+                pipeline.started_at = datetime.now(timezone.utc)
 
         except (AttributeError, TypeError, KeyError, ValueError) as e:
             logger.debug(f"Object manipulation failed setting status for pipeline {self.pipeline_id}: {e}")
@@ -1278,7 +1279,11 @@ class PipelineManager(BaseManager):
         try:
             defer_by = timedelta(seconds=job.retry_delay_seconds if is_retry and job.retry_delay_seconds else 0)
             arq_success = await self.redis.enqueue_job(
-                job.job_function, job.id, _defer_by=defer_by, _job_id=arq_job_id(job)
+                job.job_function,
+                job.id,
+                _defer_by=defer_by,
+                _job_id=arq_job_id(job),
+                _queue_name=arq_queue_name(job),
             )
         except Exception as e:
             logger.debug(f"ARQ enqueue operation failed for job {job.urn}: {e}")

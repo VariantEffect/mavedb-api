@@ -33,7 +33,7 @@ from mavedb.worker.lib.decorators.job_management import with_job_management
 from mavedb.worker.lib.managers.constants import ACTIVE_JOB_STATUSES, TERMINAL_PIPELINE_STATUSES
 from mavedb.worker.lib.managers.job_manager import JobManager
 from mavedb.worker.lib.managers.pipeline_manager import PipelineManager
-from mavedb.worker.lib.managers.utils import arq_job_id
+from mavedb.worker.lib.managers.utils import arq_job_id, arq_queue_name
 
 logger = logging.getLogger(__name__)
 
@@ -46,11 +46,11 @@ logger = logging.getLogger(__name__)
 #      how long it has legitimately been running. This is what lets a multi-hour VEP fan-out run to
 #      completion without being killed, while still catching a job that has genuinely hung.
 #   2. RUNNING_TIMEOUT_MINUTES — a wall-clock backstop for jobs that never emit progress (or whose
-#      heartbeat column is somehow stuck). Sits ~30 min under ArqWorkerSettings.job_timeout (8h) so
+#      heartbeat column is somehow stuck). Sits ~30 min under ArqWorkerSettings.job_timeout (24h) so
 #      the DB-driven sweeper, not ARQ's hard kill, is what terminates a job — keeping DB state and
 #      actual work in sync.
-PROGRESS_STALL_MINUTES = 20  # RUNNING jobs should checkpoint progress at least this often
-RUNNING_TIMEOUT_MINUTES = 450  # Wall-clock backstop (7.5h), 30 min under the 8h ARQ ceiling
+PROGRESS_STALL_MINUTES = 30  # RUNNING jobs should checkpoint progress at least this often
+RUNNING_TIMEOUT_MINUTES = 1410  # Wall-clock backstop (23.5h), 30 min under the 24h ARQ ceiling
 PENDING_TIMEOUT_MINUTES = 5  # PENDING jobs which are actionable within pipelines should be enqueued within 5 minutes
 PIPELINE_STUCK_TIMEOUT_MINUTES = (
     5  # Pipelines in non-terminal states with no active jobs should resolve within 5 minutes
@@ -179,7 +179,9 @@ async def _handle_stalled_job_retry(
     try:
         manager.prepare_queue()  # Transition to QUEUED
         db.flush()
-        result = await redis.enqueue_job(job.job_function, job.id, _job_id=arq_job_id(job))
+        result = await redis.enqueue_job(
+            job.job_function, job.id, _job_id=arq_job_id(job), _queue_name=arq_queue_name(job)
+        )
 
         if result is None:
             raise RuntimeError(
@@ -210,7 +212,7 @@ async def _handle_stalled_job_retry(
         return False
 
 
-async def _running_job_confirmed_dead(arq_id: str, redis: ArqRedis) -> bool:
+async def _running_job_confirmed_dead(arq_id: str, queue_name: str, redis: ArqRedis) -> bool:
     """Abort a RUNNING job's current ARQ attempt and report whether it is safe to re-drive.
 
     RUNNING recovery differs from QUEUED/PENDING recovery: a RUNNING job may still have a live
@@ -232,7 +234,7 @@ async def _running_job_confirmed_dead(arq_id: str, redis: ArqRedis) -> bool:
     Returns True when it is safe to re-drive the job, False when the job may still be running.
     """
     try:
-        await ArqJob(arq_id, redis).abort(timeout=ABORT_CONFIRM_TIMEOUT_SECONDS)
+        await ArqJob(arq_id, redis, _queue_name=queue_name).abort(timeout=ABORT_CONFIRM_TIMEOUT_SECONDS)
         return True
     except asyncio.TimeoutError:
         logger.warning(
@@ -265,7 +267,7 @@ async def _handle_stalled_running_job(
 
     # Could not confirm the coroutine is dead. Leave the job RUNNING; the next sweep will retry
     # the abort, and ARQ's job_timeout ceiling remains as a final backstop.
-    if not await _running_job_confirmed_dead(arq_id, redis):
+    if not await _running_job_confirmed_dead(arq_id, arq_queue_name(job), redis):
         logger.warning(
             f"Leaving stalled RUNNING job {job.urn} in place — abort unconfirmed, re-driving would risk a double-run",
             extra=manager.logging_context(),
@@ -369,7 +371,7 @@ async def cleanup_stalled_jobs(ctx: dict, job_id: int, job_manager: JobManager) 
         # A healthy job waiting for a worker slot appears QUEUED in the DB and is also
         # present in Redis; only a crashed-enqueue job has the DB state without the
         # corresponding Redis entry.
-        arq_status = await ArqJob(arq_job_id(job), job_manager.redis).status()
+        arq_status = await ArqJob(arq_job_id(job), job_manager.redis, _queue_name=arq_queue_name(job)).status()
         if arq_status in (ArqJobStatus.queued, ArqJobStatus.in_progress, ArqJobStatus.deferred):
             logger.debug(
                 f"QUEUED job {job.urn} is present in ARQ Redis (status={arq_status.value}); skipping cleanup",

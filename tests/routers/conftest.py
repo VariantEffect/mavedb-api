@@ -1,9 +1,8 @@
 from pathlib import Path
-from shutil import copytree
 
 import pytest
 
-from mavedb.models.clinical_control import ClinicalControl
+from mavedb.models.clinical_control import ClinvarControl
 from mavedb.models.contributor import Contributor
 from mavedb.models.controlled_keyword import ControlledKeyword
 from mavedb.models.enums.user_role import UserRole
@@ -52,14 +51,14 @@ def setup_router_db(session):
     db.add(License(**TEST_INACTIVE_LICENSE))
     db.add(License(**EXTRA_LICENSE))
     db.add(Contributor(**EXTRA_CONTRIBUTOR))
-    db.add(ClinicalControl(**TEST_CLINVAR_CONTROL))
-    db.add(ClinicalControl(**TEST_GENERIC_CLINICAL_CONTROL))
+    db.add(ClinvarControl(**TEST_CLINVAR_CONTROL))
+    db.add(ClinvarControl(**TEST_GENERIC_CLINICAL_CONTROL))
     db.add(GnomADVariant(**TEST_GNOMAD_VARIANT))
     db.bulk_save_objects([ControlledKeyword(**keyword_obj) for keyword_obj in TEST_DB_KEYWORDS])
     db.commit()
 
 
 @pytest.fixture
-def data_files(tmp_path):
-    copytree(Path(__file__).absolute().parent / "data", tmp_path / "data")
-    return tmp_path / "data"
+def data_files():
+    """The shared test data directory. Tests read it in place; copy a file into tmp_path before changing it."""
+    return Path(__file__).absolute().parent / "data"

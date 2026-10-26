@@ -1,7 +1,8 @@
 import logging
 from collections import Counter, defaultdict
+from datetime import datetime
 from operator import attrgetter
-from typing import TYPE_CHECKING, BinaryIO, Optional, Sequence
+from typing import TYPE_CHECKING, BinaryIO, Iterable, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -23,6 +24,7 @@ from mavedb.lib.mave.utils import is_csv_null
 from mavedb.lib.permissions import Action, has_permission
 from mavedb.lib.types.authentication import UserData
 from mavedb.lib.validation.constants.general import null_values_list
+from mavedb.models.allele import Allele
 from mavedb.models.contributor import Contributor
 from mavedb.models.controlled_keyword import ControlledKeyword
 from mavedb.models.doi_identifier import DoiIdentifier
@@ -32,7 +34,8 @@ from mavedb.models.experiment import Experiment
 from mavedb.models.experiment_controlled_keyword import ExperimentControlledKeywordAssociation
 from mavedb.models.experiment_publication_identifier import ExperimentPublicationIdentifierAssociation
 from mavedb.models.experiment_set import ExperimentSet
-from mavedb.models.mapped_variant import MappedVariant
+from mavedb.models.mapping_record import MappingRecord
+from mavedb.models.mapping_record_allele import MappingRecordAllele
 from mavedb.models.publication_identifier import PublicationIdentifier
 from mavedb.models.refseq_identifier import RefseqIdentifier
 from mavedb.models.refseq_offset import RefseqOffset
@@ -444,10 +447,12 @@ def find_meta_analyses_for_experiment_sets(db: Session, urns: list[str]) -> list
     """
     Find all score sets that are meta-analyses for score sets from a specified collection of experiment sets.
 
+    Results are not filtered by visibility or ownership; callers must check permissions before using them.
+
     :param db: An active database session.
     :param urns: A list of experiment set URNS.
-    :return: A score set that is a meta-analysis for score sets belonging to exactly the collection of experiment sets
-      specified by urns; or None if there is no such meta-analysis.
+    :return: The score sets, ordered by ID, that are meta-analyses for score sets belonging to exactly the collection
+      of experiment sets specified by urns.
     """
     # Ensure that URNs are not repeated in the list.
     urns = list(set(urns))
@@ -480,8 +485,22 @@ def find_meta_analyses_for_experiment_sets(db: Session, urns: list[str]) -> list
         .filter(*urn_filters)
         .group_by(ScoreSet.id)
         .having(func.count(func.distinct(analyzed_experiment_set.id)) == len(urns))
+        .order_by(ScoreSet.id)
         .all()
     )
+
+
+def readable_score_set_urns(user_data: Optional[UserData], score_sets: Iterable[ScoreSet]) -> set[str]:
+    """Return the URNs of ``score_sets`` the caller may read.
+
+    For narrowing URN lists that view models build from ORM relationships with no knowledge of the caller,
+    such as ``meta_analyzed_by_score_set_urns`` or a collection's ``score_set_urns``.
+    """
+    return {
+        score_set.urn
+        for score_set in score_sets
+        if score_set.urn is not None and has_permission(user_data, score_set, Action.READ).permitted
+    }
 
 
 def find_superseded_score_set_tail(
@@ -541,35 +560,50 @@ def find_publish_or_private_superseded_score_set_tail(
     return score_set
 
 
-def get_current_mapped_variants_for_annotation(db: Session, score_set: ScoreSet) -> Sequence[MappedVariant]:
-    """
-    Load the current mapped variants for a score set with the relationships required to build VA-Spec
-    annotations eagerly loaded.
+def get_annotatable_variants(
+    db: Session, score_set: ScoreSet, *, as_of: Optional[datetime] = None
+) -> Sequence[Variant]:
+    """Load a score set's annotatable variants from its variant's allele-graph, with the score-set
+    relationships the VA-Spec builders need eagerly loaded.
 
-    This is the single source of truth for the eager-load shape shared by the annotated-variant
-    streaming endpoints and the public data export. The annotation builders reach through
-    ``MappedVariant.variant.score_set`` for publications, contributors, license, experiment, and score
-    calibrations, so each of those is loaded up front to avoid per-variant lazy loads.
+    A variant is *annotatable* when it has a live ``MappingRecord`` whose authoritative allele carries a
+    ``post_mapped`` VRS — exactly the condition under which :func:`annotation.context.variant_annotation_context`
+    yields a context. This is the single source of truth for the eager-load shape shared by the
+    annotated-variant streaming endpoints and the public data export. The annotation builders reach through
+    ``variant.score_set`` for publications, contributors, license, experiment, and score calibrations, so
+    each of those is loaded up front to avoid per-variant lazy loads.
+
+    ``as_of`` reconstructs the annotatable set as it stood at a past instant: the same half-open
+    ``[valid_from, valid_to)`` predicate is applied to both the record and the authoritative link, so the
+    set is evaluated at one moment (matching :func:`annotation.context.variant_annotation_context`'s own
+    ``as_of``, so a per-variant context can be rebuilt at the same instant downstream). Defaults to the
+    currently-live rows.
     """
     return (
-        db.query(MappedVariant)
-        .join(MappedVariant.variant)
-        .join(Variant.score_set)
-        .filter(Variant.score_set_id == score_set.id)
-        .filter(MappedVariant.current.is_(True))
-        .options(
-            contains_eager(MappedVariant.variant).contains_eager(Variant.score_set),
-            contains_eager(MappedVariant.variant)
-            .contains_eager(Variant.score_set)
-            .selectinload(ScoreSet.publication_identifier_associations),
-            contains_eager(MappedVariant.variant).contains_eager(Variant.score_set).selectinload(ScoreSet.created_by),
-            contains_eager(MappedVariant.variant).contains_eager(Variant.score_set).selectinload(ScoreSet.modified_by),
-            contains_eager(MappedVariant.variant).contains_eager(Variant.score_set).selectinload(ScoreSet.license),
-            contains_eager(MappedVariant.variant).contains_eager(Variant.score_set).selectinload(ScoreSet.experiment),
-            contains_eager(MappedVariant.variant)
-            .contains_eager(Variant.score_set)
-            .selectinload(ScoreSet.score_calibrations),
+        db.scalars(
+            select(Variant)
+            .join(MappingRecord, and_(MappingRecord.variant_id == Variant.id, MappingRecord.live_at(as_of)))
+            .join(
+                MappingRecordAllele,
+                and_(
+                    MappingRecordAllele.mapping_record_id == MappingRecord.id,
+                    MappingRecordAllele.is_authoritative.is_(True),
+                    MappingRecordAllele.live_at(as_of),
+                ),
+            )
+            .join(Allele, and_(Allele.id == MappingRecordAllele.allele_id, Allele.post_mapped.isnot(None)))
+            .where(Variant.score_set_id == score_set.id)
+            .options(
+                selectinload(Variant.score_set).selectinload(ScoreSet.publication_identifier_associations),
+                selectinload(Variant.score_set).selectinload(ScoreSet.created_by),
+                selectinload(Variant.score_set).selectinload(ScoreSet.modified_by),
+                selectinload(Variant.score_set).selectinload(ScoreSet.license),
+                selectinload(Variant.score_set).selectinload(ScoreSet.experiment),
+                selectinload(Variant.score_set).selectinload(ScoreSet.score_calibrations),
+            )
+            .distinct()
         )
+        .unique()
         .all()
     )
 
@@ -778,8 +812,6 @@ def refresh_variant_urns(db: Session, score_set: ScoreSet):
         refreshed_urn = f"{score_set.urn}#{variant_number}"
         variant.urn = refreshed_urn
         db.add(variant)
-
-    db.commit()
 
 
 def bulk_create_urns(n, score_set, reset_counter=False) -> list[str]:

@@ -20,6 +20,7 @@ services:
       REDIS_PORT: 6379
       REDIS_SSL: "false"
       LOG_CONFIG: dev
+      PYTHONPATH: "/variant-annotation:/code/src"
     ports:
       - "8002:8000"
     ulimits:
@@ -28,9 +29,10 @@ services:
         hard: 65536
     volumes:
       - .:/code
+      - ../variant-annotation:/variant-annotation
       - mavedb-seqrepo-dev:/usr/local/share/seqrepo
 
-  worker:
+  worker: &worker
     image: mavedb-api/mavedb-worker:dev
     build:
       context: .
@@ -45,17 +47,25 @@ services:
       REDIS_PORT: 6379
       REDIS_SSL: "false"
       LOG_CONFIG: dev
+      PYTHONPATH: "/variant-annotation:/code/src"
     ulimits:
       nofile:
         soft: 65536
         hard: 65536
     volumes:
       - .:/code
+      - ../variant-annotation:/variant-annotation
       - mavedb-seqrepo-dev:/usr/local/share/seqrepo
     depends_on:
       - db
       - redis
       - moto-init
+
+  # Runs only start_pipeline and create_variants_for_score_set (the fast-lane queue), as in production, so
+  # variant creation never waits behind mapping jobs on the main worker.
+  fast-worker:
+    <<: *worker
+    command: bash -c "arq mavedb.worker.FastLaneWorkerSettings --watch ./src"
 
   dcd-mapping:
     build: ../dcd_mapping
@@ -88,13 +98,13 @@ services:
       - mavedb-seqrepo-dev:/usr/local/share/seqrepo
 
   db:
-    image: postgres:14
+    image: postgres:15
     env_file:
       - settings/.env.dev
     ports:
       - "5434:5432"
     volumes:
-      - mavedb-data-dev:/var/lib/postgresql/data
+      - mavedb-data-dev-15:/var/lib/postgresql/data
 
   redis:
     image: redis:7.2.3
@@ -125,6 +135,6 @@ services:
       - mavedb-seqrepo-dev:/usr/local/share/seqrepo
 
 volumes:
-  mavedb-data-dev:
+  mavedb-data-dev-15:
   mavedb-redis-dev:
   mavedb-seqrepo-dev:

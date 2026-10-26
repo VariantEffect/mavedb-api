@@ -35,7 +35,7 @@ from mavedb.worker.jobs.system.cleanup import (
     cleanup_stalled_jobs,
 )
 from mavedb.worker.lib.managers.job_manager import JobManager
-from mavedb.worker.lib.managers.utils import arq_job_id
+from mavedb.worker.lib.managers.utils import FAST_LANE_QUEUE_NAME, arq_job_id
 
 pytestmark = pytest.mark.usefixtures("patch_db_session_ctxmgr")
 
@@ -1714,6 +1714,37 @@ class TestCleanupStalledJobsIntegration:
         assert recent_queued.retry_count == 0
         assert recent_running.retry_count == 0
 
+    async def test_cleanup_integration_leaves_fast_lane_queued_job_alone(self, standalone_worker_context, session):
+        """Integration test: the Redis presence check looks for a fast-lane job on the fast-lane queue."""
+        queued_creation = JobRun(
+            job_type="test_job",
+            job_function="create_variants_for_score_set",
+            status=JobStatus.QUEUED,
+            created_at=datetime.now(timezone.utc) - timedelta(minutes=PENDING_TIMEOUT_MINUTES + 5),
+            started_at=None,
+            max_retries=3,
+            retry_count=0,
+            job_params={},
+        )
+        session.add(queued_creation)
+        session.commit()
+
+        arq_redis = standalone_worker_context["redis"]
+        await arq_redis.enqueue_job(
+            "create_variants_for_score_set",
+            queued_creation.id,
+            _job_id=arq_job_id(queued_creation),
+            _queue_name=FAST_LANE_QUEUE_NAME,
+        )
+
+        result = await cleanup_stalled_jobs(standalone_worker_context)
+
+        assert result.status == JobStatus.SUCCEEDED
+        assert result.data["total_cleaned"] == 0
+        session.refresh(queued_creation)
+        assert queued_creation.status == JobStatus.QUEUED
+        assert queued_creation.retry_count == 0
+
     async def test_cleanup_integration_updates_progress_correctly(self, standalone_worker_context, session):
         """Integration test: cleanup job updates progress correctly and returns proper data."""
         # Create stalled jobs to trigger progress updates across different states
@@ -2639,14 +2670,16 @@ class TestCleanupStalledJobsArqIntegration:
         await arq_worker.async_run()
         # Don't call run_check() - the retried test_function doesn't exist and would fail
 
-        # Verify the cleanup job succeeded
-        cleanup_job = session.execute(
-            select(JobRun).where(JobRun.job_function == "cleanup_stalled_jobs")
-        ).scalar_one_or_none()
+        # Verify the cleanup job succeeded. Asserted over every run rather than via
+        # `scalar_one_or_none`, because the `arq_worker` fixture registers `BACKGROUND_CRONJOBS` and
+        # `cleanup_stalled_jobs_cron` fires at minutes {5, 15, 25, 35, 45, 55}. A burst run that happens
+        # to straddle one of those minutes executes the cron alongside the job enqueued above, so the
+        # row count depends on the wall clock. Every run must still succeed, which is the property here.
+        cleanup_jobs = session.scalars(select(JobRun).where(JobRun.job_function == "cleanup_stalled_jobs")).all()
 
-        assert cleanup_job is not None
-        assert cleanup_job.status == JobStatus.SUCCEEDED
-        assert cleanup_job.job_type == "cron_job"
+        assert cleanup_jobs
+        assert all(job.status == JobStatus.SUCCEEDED for job in cleanup_jobs)
+        assert all(job.job_type == "cron_job" for job in cleanup_jobs)
 
         # Verify the stalled job was cleaned up
         session.refresh(stalled_job)

@@ -1,6 +1,7 @@
 import logging
 from typing import Optional
 
+import pandas as pd
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from sqlalchemy.orm import Session, selectinload
 
@@ -25,8 +26,17 @@ from mavedb.lib.score_calibrations import (
 )
 from mavedb.lib.score_sets import csv_data_to_df
 from mavedb.lib.types.authentication import UserData
-from mavedb.lib.validation.constants.general import calibration_class_column_name, calibration_variant_column_name
-from mavedb.lib.validation.dataframe.calibration import validate_and_standardize_calibration_classes_dataframe
+from mavedb.lib.validation.constants.general import (
+    calibration_class_column_name,
+    calibration_control_status_column_name,
+    calibration_variant_column_name,
+    hgvs_nt_column,
+    hgvs_pro_column,
+)
+from mavedb.lib.validation.dataframe.calibration import (
+    validate_and_standardize_calibration_classes_dataframe,
+    validate_and_standardize_calibration_controls_dataframe,
+)
 from mavedb.lib.validation.exceptions import ValidationError
 from mavedb.models.score_calibration import ScoreCalibration
 from mavedb.models.score_calibration_functional_classification import ScoreCalibrationFunctionalClassification
@@ -67,18 +77,27 @@ def list_my_calibrations(
     db: Session = Depends(deps.get_db),
     user_data: UserData = Depends(require_current_user),
 ) -> list[ScoreCalibration]:
-    """List all score calibrations created by the current user."""
-    return (
+    """
+    List the score calibrations created by the current user that the user may still read.
+
+    Calibrations on score sets the user can no longer read, for example after being removed as a
+    contributor, are omitted.
+    """
+    calibrations = (
         db.query(ScoreCalibration)
         .filter(ScoreCalibration.created_by_id == user_data.user.id)
         .options(selectinload(ScoreCalibration.score_set).selectinload(ScoreSet.contributors))
         .all()
     )
 
+    return [
+        calibration for calibration in calibrations if has_permission(user_data, calibration, Action.READ).permitted
+    ]
+
 
 @router.get(
     "/{urn}",
-    response_model=score_calibration.ScoreCalibrationWithScoreSetUrn,
+    response_model=score_calibration.ScoreCalibrationDetailWithScoreSetUrn,
     responses={404: {}},
 )
 def get_score_calibration(
@@ -148,7 +167,7 @@ async def get_score_calibrations_for_score_set(
 
 @router.get(
     "/score-set/{score_set_urn}/primary",
-    response_model=score_calibration.ScoreCalibrationWithScoreSetUrn,
+    response_model=score_calibration.ScoreCalibrationDetailWithScoreSetUrn,
     responses={404: {}},
 )
 async def get_primary_score_calibrations_for_score_set(
@@ -202,7 +221,7 @@ async def get_primary_score_calibrations_for_score_set(
 
 @router.post(
     "/",
-    response_model=score_calibration.ScoreCalibrationWithScoreSetUrn,
+    response_model=score_calibration.ScoreCalibrationDetailWithScoreSetUrn,
     responses={404: {}, 422: {"description": "Validation Error"}},
     openapi_extra={
         "requestBody": {
@@ -224,6 +243,11 @@ async def get_primary_score_calibrations_for_score_set(
                                 "format": "binary",
                                 "description": "CSV file containing variant classifications",
                             },
+                            "controls_file": {
+                                "type": "string",
+                                "format": "binary",
+                                "description": "CSV file containing calibration controls",
+                            },
                         },
                     }
                 },
@@ -238,6 +262,10 @@ async def create_score_calibration_route(
     classes_file: Optional[UploadFile] = File(
         None,
         description=f"CSV file containing variant classifications. This file must contain two columns: '{calibration_variant_column_name}' and '{calibration_class_column_name}'.",
+    ),
+    controls_file: Optional[UploadFile] = File(
+        None,
+        description=f"CSV file containing calibration controls. This file must contain a variant column (one of '{calibration_variant_column_name}', '{hgvs_nt_column}', '{hgvs_pro_column}') and a '{calibration_control_status_column_name}' column.",
     ),
     db: Session = Depends(deps.get_db),
     user_data: UserData = Depends(require_current_user_with_email),
@@ -272,6 +300,7 @@ async def create_score_calibration_route(
     **Form Fields**:
     - `calibration_json` (string, required): JSON string containing the calibration data
     - `classes_file` (file, optional): CSV file containing variant classifications
+    - `controls_file` (file, optional): CSV file containing calibration controls
 
     **Example**:
     ```bash
@@ -287,10 +316,16 @@ async def create_score_calibration_route(
     - If uploading a classes_file, it must be a valid CSV with variant classification data
     - User must have ADD_CALIBRATION permission on the score set (any authenticated user for
       published sets; contributors/owners/admins for private sets)
-      
+
     ## File Upload Details
     The `classes_file` parameter accepts CSV files containing variant classification data.
     The file should have appropriate headers and contain columns for variant urns and class names.
+
+    The `controls_file` parameter accepts a CSV of calibration controls with a variant column
+    (one of `variant_urn`, `hgvs_nt`, `hgvs_pro`) and a `clinical_status` column (`pathogenic` or
+    `benign`, case-insensitive). Controls may be supplied either via this file or inline in
+    `calibration_json`, but not both. Controls are accepted only with `controls_not_phi: true`, the
+    submitter's affirmation that they contain no protected health information (PHI).
 
     ## Response
     Returns the created score calibration with its generated URN and associated score set information.
@@ -326,6 +361,10 @@ async def create_score_calibration_route(
             raise HTTPException(
                 status_code=400, detail=f"Error decoding file: {e}. Ensure the file has correct values."
             )
+        except pd.errors.ParserError as e:
+            raise HTTPException(
+                status_code=400, detail=f"Error parsing classes file: {e}. Ensure the file is a valid CSV."
+            )
 
         try:
             standardized_classes_df, index_column = validate_and_standardize_calibration_classes_dataframe(
@@ -338,9 +377,42 @@ async def create_score_calibration_route(
                 detail=[{"loc": [e.custom_loc or "classesFile"], "msg": str(e), "type": "value_error"}],
             )
 
-    created_calibration = await create_score_calibration_in_score_set(
-        db, calibration, user_data.user, variant_classes if classes_file else None
-    )
+    # Controls may be supplied inline in the JSON payload or as a CSV, but not both.
+    if calibration.controls is not None and controls_file:
+        raise HTTPException(
+            status_code=422,
+            detail="Provide calibration controls either inline or via controls_file, not both.",
+        )
+
+    if controls_file:
+        try:
+            controls_df = csv_data_to_df(controls_file.file, induce_hgvs_cols=False)
+        except UnicodeDecodeError as e:
+            raise HTTPException(
+                status_code=400, detail=f"Error decoding file: {e}. Ensure the file has correct values."
+            )
+        except pd.errors.ParserError as e:
+            raise HTTPException(
+                status_code=400, detail=f"Error parsing controls file: {e}. Ensure the file is a valid CSV."
+            )
+
+        try:
+            calibration.controls = validate_and_standardize_calibration_controls_dataframe(db, score_set, controls_df)
+        except ValidationError as e:
+            raise HTTPException(
+                status_code=422,
+                detail=[{"loc": [e.custom_loc or "controlsFile"], "msg": str(e), "type": "value_error"}],
+            )
+
+    try:
+        created_calibration = await create_score_calibration_in_score_set(
+            db, calibration, user_data.user, variant_classes if classes_file else None
+        )
+    except ValidationError as e:
+        raise HTTPException(
+            status_code=422,
+            detail=[{"loc": e.custom_loc or ["body"], "msg": str(e), "type": "value_error"}],
+        )
 
     db.commit()
     db.refresh(created_calibration)
@@ -350,7 +422,7 @@ async def create_score_calibration_route(
 
 @router.put(
     "/{urn}",
-    response_model=score_calibration.ScoreCalibrationWithScoreSetUrn,
+    response_model=score_calibration.ScoreCalibrationDetailWithScoreSetUrn,
     responses={404: {}, 422: {"description": "Validation Error"}},
     openapi_extra={
         "requestBody": {
@@ -372,6 +444,11 @@ async def create_score_calibration_route(
                                 "format": "binary",
                                 "description": "CSV file containing updated variant classifications",
                             },
+                            "controls_file": {
+                                "type": "string",
+                                "format": "binary",
+                                "description": "CSV file containing updated calibration controls (replaces existing)",
+                            },
                         },
                     }
                 },
@@ -387,6 +464,10 @@ async def modify_score_calibration_route(
     classes_file: Optional[UploadFile] = File(
         None,
         description=f"CSV file containing variant classifications. This file must contain two columns: '{calibration_variant_column_name}' and '{calibration_class_column_name}'.",
+    ),
+    controls_file: Optional[UploadFile] = File(
+        None,
+        description=f"CSV file containing calibration controls. This file must contain a variant column (one of '{calibration_variant_column_name}', '{hgvs_nt_column}', '{hgvs_pro_column}') and a '{calibration_control_status_column_name}' column. Replaces existing controls.",
     ),
     db: Session = Depends(deps.get_db),
     user_data: UserData = Depends(require_current_user_with_email),
@@ -421,6 +502,7 @@ async def modify_score_calibration_route(
     **Form Fields**:
     - `calibration_json` (string, required): JSON string containing the calibration update data
     - `classes_file` (file, optional): CSV file containing updated variant classifications
+    - `controls_file` (file, optional): CSV file containing calibration controls (replaces existing)
 
     **Example**:
     ```bash
@@ -441,6 +523,16 @@ async def modify_score_calibration_route(
     If provided, this will replace the existing classification data for the calibration.
     The file should have appropriate headers and follow the expected format for variant
     classifications within the associated score set.
+
+    The `controls_file` parameter accepts a CSV of calibration controls with a variant column
+    (one of `variant_urn`, `hgvs_nt`, `hgvs_pro`) and a `clinical_status` column (`pathogenic` or
+    `benign`, case-insensitive). If provided, it replaces the calibration's existing controls.
+    Controls may be supplied either via this file or inline in `calibration_json`, but not both;
+    omitting both leaves existing controls unchanged.
+
+    Controls are stored only while `controls_not_phi` is true. New controls must be submitted with
+    `controls_not_phi: true` in the same request; setting it to false or null without new controls
+    deletes the existing controls.
 
     ## Response
     Returns the updated score calibration with all modifications applied and any new
@@ -494,6 +586,10 @@ async def modify_score_calibration_route(
             raise HTTPException(
                 status_code=400, detail=f"Error decoding file: {e}. Ensure the file has correct values."
             )
+        except pd.errors.ParserError as e:
+            raise HTTPException(
+                status_code=400, detail=f"Error parsing classes file: {e}. Ensure the file is a valid CSV."
+            )
 
         try:
             standardized_classes_df, index_column = validate_and_standardize_calibration_classes_dataframe(
@@ -506,9 +602,45 @@ async def modify_score_calibration_route(
                 detail=[{"loc": [e.custom_loc or "classesFile"], "msg": str(e), "type": "value_error"}],
             )
 
-    updated_calibration = await modify_score_calibration(
-        db, item, calibration_update, user_data.user, variant_classes if classes_file else None
-    )
+    # Controls may be supplied inline in the JSON payload or as a CSV, but not both. A controls_file
+    # replaces existing controls; omitting both leaves them unchanged (see modify replace semantics).
+    if calibration_update.controls is not None and controls_file:
+        raise HTTPException(
+            status_code=422,
+            detail="Provide calibration controls either inline or via controls_file, not both.",
+        )
+
+    if controls_file:
+        try:
+            controls_df = csv_data_to_df(controls_file.file, induce_hgvs_cols=False)
+        except UnicodeDecodeError as e:
+            raise HTTPException(
+                status_code=400, detail=f"Error decoding file: {e}. Ensure the file has correct values."
+            )
+        except pd.errors.ParserError as e:
+            raise HTTPException(
+                status_code=400, detail=f"Error parsing controls file: {e}. Ensure the file is a valid CSV."
+            )
+
+        try:
+            calibration_update.controls = validate_and_standardize_calibration_controls_dataframe(
+                db, score_set, controls_df
+            )
+        except ValidationError as e:
+            raise HTTPException(
+                status_code=422,
+                detail=[{"loc": [e.custom_loc or "controlsFile"], "msg": str(e), "type": "value_error"}],
+            )
+
+    try:
+        updated_calibration = await modify_score_calibration(
+            db, item, calibration_update, user_data.user, variant_classes if classes_file else None
+        )
+    except ValidationError as e:
+        raise HTTPException(
+            status_code=422,
+            detail=[{"loc": e.custom_loc or ["body"], "msg": str(e), "type": "value_error"}],
+        )
 
     db.commit()
     db.refresh(updated_calibration)
@@ -553,7 +685,7 @@ async def delete_score_calibration_route(
 
 @router.post(
     "/{urn}/promote-to-primary",
-    response_model=score_calibration.ScoreCalibrationWithScoreSetUrn,
+    response_model=score_calibration.ScoreCalibrationDetailWithScoreSetUrn,
     responses={404: {}},
 )
 async def promote_score_calibration_to_primary_route(
@@ -569,7 +701,11 @@ async def promote_score_calibration_to_primary_route(
     Promote a score calibration to be the primary calibration for its associated score set.
     """
     save_to_logging_context(
-        {"requested_resource": urn, "resource_property": "primary", "demote_existing_primary": demote_existing_primary}
+        {
+            "requested_resource": urn,
+            "resource_property": "primary",
+            "demote_existing_primary": demote_existing_primary,
+        }
     )
 
     item = (
@@ -582,6 +718,10 @@ async def promote_score_calibration_to_primary_route(
         logger.debug("The requested score calibration does not exist", extra=logging_context())
         raise HTTPException(status_code=404, detail="The requested score calibration does not exist")
 
+    # CHANGE_RANK admits score set contributors to community calibrations they may not READ. Only public
+    # calibrations can be ranked, so asserting READ first refuses nothing legitimate and keeps this route
+    # from returning, or describing, a calibration the caller cannot see.
+    assert_permission(user_data, item, Action.READ)
     assert_permission(user_data, item, Action.CHANGE_RANK)
 
     if item.primary:
@@ -622,7 +762,7 @@ async def promote_score_calibration_to_primary_route(
 
 @router.post(
     "/{urn}/demote-from-primary",
-    response_model=score_calibration.ScoreCalibrationWithScoreSetUrn,
+    response_model=score_calibration.ScoreCalibrationDetailWithScoreSetUrn,
     responses={404: {}},
 )
 def demote_score_calibration_from_primary_route(
@@ -646,6 +786,10 @@ def demote_score_calibration_from_primary_route(
         logger.debug("The requested score calibration does not exist", extra=logging_context())
         raise HTTPException(status_code=404, detail="The requested score calibration does not exist")
 
+    # CHANGE_RANK admits score set contributors to community calibrations they may not READ. Only public
+    # calibrations can be ranked, so asserting READ first refuses nothing legitimate and keeps this route
+    # from returning, or describing, a calibration the caller cannot see.
+    assert_permission(user_data, item, Action.READ)
     assert_permission(user_data, item, Action.CHANGE_RANK)
 
     if not item.primary:
@@ -661,7 +805,7 @@ def demote_score_calibration_from_primary_route(
 
 @router.post(
     "/{urn}/publish",
-    response_model=score_calibration.ScoreCalibrationWithScoreSetUrn,
+    response_model=score_calibration.ScoreCalibrationDetailWithScoreSetUrn,
     responses={404: {}},
 )
 def publish_score_calibration_route(
@@ -672,6 +816,8 @@ def publish_score_calibration_route(
 ) -> ScoreCalibration:
     """
     Publish a score calibration, making it publicly visible.
+
+    The calibration's score set must already be published.
     """
     save_to_logging_context({"requested_resource": urn, "resource_property": "private"})
 
@@ -691,15 +837,14 @@ def publish_score_calibration_route(
         logger.debug("The requested score calibration is already public", extra=logging_context())
         return item
 
-    # XXX: desired?
-    # if item.score_set.private:
-    #     logger.debug(
-    #         "Score calibrations associated with private score sets cannot be published", extra=logging_context()
-    #     )
-    #     raise HTTPException(
-    #         status_code=400,
-    #         detail="Score calibrations associated with private score sets cannot be published. First publish the score set, then calibrations.",
-    #     )
+    if item.score_set.private:
+        logger.debug(
+            "Score calibrations associated with private score sets cannot be published", extra=logging_context()
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="Score calibrations associated with private score sets cannot be published. First publish the score set, then calibrations.",
+        )
 
     item = publish_score_calibration(db, item, user_data.user)
     db.commit()
@@ -729,7 +874,11 @@ def get_functional_classification_variants(
     a `variant_count` summary for performance.
     """
     save_to_logging_context(
-        {"requested_resource": urn, "requested_classification": classification_id, "resource_property": "variants"}
+        {
+            "requested_resource": urn,
+            "requested_classification": classification_id,
+            "resource_property": "variants",
+        }
     )
 
     calibration = (

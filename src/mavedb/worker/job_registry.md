@@ -13,6 +13,7 @@ BACKGROUND_FUNCTIONS: List[Callable] = [
     # Variant processing jobs
     create_variants_for_score_set,
     map_variants_for_score_set,
+    reverse_translate_variants_for_score_set,
     # External service jobs
     submit_score_set_mappings_to_car,
     submit_score_set_mappings_to_ldh,
@@ -36,14 +37,15 @@ BACKGROUND_CRONJOBS: List[CronJob] = [
     cron(
         refresh_materialized_views,
         name="refresh_all_materialized_views",
-        hour=20, minute=0,
+        hour=20,
+        minute=0,
         keep_result=timedelta(minutes=2).total_seconds(),
     ),
     cron(
         cleanup_stalled_jobs,
         name="cleanup_stalled_jobs_cron",
-        minute={15, 45},  # Every 30 minutes
-        keep_result=timedelta(minutes=25).total_seconds(),
+        minute={5, 15, 25, 35, 45, 55},  # Every 10 minutes
+        keep_result=timedelta(minutes=9).total_seconds(),
     ),
 ]
 ```
@@ -102,17 +104,17 @@ async def submit_to_new_service(ctx: dict, job_id: int, job_manager: JobManager)
     _job_required_params = ["score_set_id", "correlation_id"]
     validate_job_params(_job_required_params, job)
 
-    score_set = job_manager.db.scalars(
-        select(ScoreSet).where(ScoreSet.id == job.job_params["score_set_id"])
-    ).one()
+    score_set = job_manager.db.scalars(select(ScoreSet).where(ScoreSet.id == job.job_params["score_set_id"])).one()
     correlation_id = job.job_params["correlation_id"]
 
-    job_manager.save_to_context({
-        "application": "mavedb-worker",
-        "function": "submit_to_new_service",
-        "resource": score_set.urn,
-        "correlation_id": correlation_id,
-    })
+    job_manager.save_to_context(
+        {
+            "application": "mavedb-worker",
+            "function": "submit_to_new_service",
+            "resource": score_set.urn,
+            "correlation_id": correlation_id,
+        }
+    )
     job_manager.update_progress(0, 100, "Starting NewService submission.")
     logger.info("Started NewService submission", extra=job_manager.logging_context())
 
@@ -147,16 +149,18 @@ BACKGROUND_FUNCTIONS: List[Callable] = [
 In `src/mavedb/lib/workflow/definitions.py`, add a `JobDefinition` to the appropriate pipeline:
 
 ```python
-{
-    "key": "submit_to_new_service",
-    "function": "submit_to_new_service",
-    "type": JobType.MAPPED_VARIANT_ANNOTATION,
-    "params": {
-        "correlation_id": None,
-        "score_set_id": None,
+(
+    {
+        "key": "submit_to_new_service",
+        "function": "submit_to_new_service",
+        "type": JobType.MAPPED_VARIANT_ANNOTATION,
+        "params": {
+            "correlation_id": None,
+            "score_set_id": None,
+        },
+        "dependencies": [("map_variants_for_score_set", DependencyType.SUCCESS_REQUIRED)],
     },
-    "dependencies": [("map_variants_for_score_set", DependencyType.SUCCESS_REQUIRED)],
-},
+)
 ```
 
 ### 5. Write tests
@@ -202,7 +206,8 @@ BACKGROUND_CRONJOBS: List[CronJob] = [
     cron(
         my_maintenance_job,
         name="my_maintenance_job_cron",
-        hour=4, minute=0,  # Run daily at 4:00 AM
+        hour=4,
+        minute=0,  # Run daily at 4:00 AM
         keep_result=timedelta(minutes=5).total_seconds(),
     ),
 ]
@@ -231,16 +236,26 @@ The `ArqWorkerSettings` class (in `settings/worker.py`) brings everything togeth
 
 ```python
 class ArqWorkerSettings:
-    on_startup = startup          # Create ProcessPoolExecutor
+    on_startup = startup  # Create ProcessPoolExecutor
     on_shutdown = shutdown
-    on_job_start = on_job_start   # Initialize hdp (HGVS data provider), state dict
+    on_job_start = on_job_start  # Initialize hdp (HGVS data provider), state dict
     on_job_end = on_job_end
-    after_job_end = log_job       # Canonical job logging
+    after_job_end = log_job  # Canonical job logging
     redis_settings = RedisWorkerSettings
     functions = BACKGROUND_FUNCTIONS
     cron_jobs = BACKGROUND_CRONJOBS
-    job_timeout = 5 * 60 * 60    # 5 hours
+    max_jobs = MAX_JOBS  # 2; limits event-loop starvation from sync DB calls
+    job_timeout = JOB_TIMEOUT_SECONDS  # 24 hours
+    allow_abort_jobs = True  # Lets cleanup_stalled_jobs abort a wedged RUNNING job
 ```
+
+### Fast-lane worker
+
+`ArqFastLaneWorkerSettings` runs as a second worker process (`arq mavedb.worker.FastLaneWorkerSettings`, its own container on the worker host). It consumes only `FAST_LANE_QUEUE_NAME` and registers only the jobs in `FAST_LANE_JOB_FUNCTIONS` (`start_pipeline`, `create_variants_for_score_set`), so new pipelines get their variants created even while hour-long mapping jobs hold every main-worker slot. It runs no cron jobs.
+
+Routing lives in `arq_queue_name()` (`lib/managers/utils.py`). Every ARQ call that takes a queue — `enqueue_job(_queue_name=...)`, `Job(..., _queue_name=...).status()` / `.abort()` — must resolve it from the `JobRun` there; a status check against the wrong queue reports a queued job as missing. To move a job into the fast lane, add its function name to `FAST_LANE_JOB_FUNCTIONS`; keep it short-running, since it shares two slots with variant creation.
+
+ARQ reads settings from the class `__dict__`, so the fast-lane class repeats its attributes rather than subclassing `ArqWorkerSettings`.
 
 The lifecycle hooks (in `settings/lifecycle.py`) manage the ARQ context dict (`ctx`):
 - `startup`: Creates `ProcessPoolExecutor` for CPU-intensive tasks

@@ -39,7 +39,7 @@ from mavedb.worker.lib.managers.exceptions import (
     PipelineTransitionError,
 )
 from mavedb.worker.lib.managers.pipeline_manager import PipelineManager
-from mavedb.worker.lib.managers.utils import arq_job_id
+from mavedb.worker.lib.managers.utils import arq_job_id, arq_queue_name
 from tests.helpers.transaction_spy import TransactionSpy
 
 HANDLED_EXCEPTIONS_DURING_OBJECT_MANIPULATION = (
@@ -3349,9 +3349,9 @@ class TestSetPipelineStatusUnit:
         mock_pipeline.finished_at = None
 
         with TransactionSpy.spy(mock_pipeline_manager.db):
-            before_update = datetime.datetime.now()
+            before_update = datetime.datetime.now(tz=datetime.timezone.utc)
             mock_pipeline_manager.set_pipeline_status(pipeline_status)
-            after_update = datetime.datetime.now()
+            after_update = datetime.datetime.now(tz=datetime.timezone.utc)
 
             assert mock_pipeline.status == pipeline_status
             assert mock_pipeline.finished_at is not None
@@ -3377,9 +3377,9 @@ class TestSetPipelineStatusUnit:
         """Test that setting status to RUNNING sets the started_at property if not already set."""
         mock_pipeline.started_at = initial_started_at
         with TransactionSpy.spy(mock_pipeline_manager.db):
-            before_update = datetime.datetime.now()
+            before_update = datetime.datetime.now(tz=datetime.timezone.utc)
             mock_pipeline_manager.set_pipeline_status(PipelineStatus.RUNNING)
-            after_update = datetime.datetime.now()
+            after_update = datetime.datetime.now(tz=datetime.timezone.utc)
 
             assert mock_pipeline.status == PipelineStatus.RUNNING
 
@@ -3567,6 +3567,7 @@ class TestEnqueueInArqUnit:
             mock_job.id,
             _defer_by=datetime.timedelta(seconds=mock_job.retry_delay_seconds if retry else 0),
             _job_id=arq_job_id(mock_job),
+            _queue_name=arq_queue_name(mock_job),
         )
 
     @pytest.mark.asyncio

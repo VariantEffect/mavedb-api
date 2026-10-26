@@ -43,14 +43,14 @@ PIPELINE_DEFINITIONS: dict[str, PipelineDefinition] = {
         "description": "Human-readable description of what this pipeline does",
         "job_definitions": [
             {
-                "key": "first_job",                          # Unique key within pipeline
-                "function": "first_job_function_name",       # Must match registered function name
-                "type": JobType.VARIANT_CREATION,            # Job category enum
+                "key": "first_job",  # Unique key within pipeline
+                "function": "first_job_function_name",  # Must match registered function name
+                "type": JobType.VARIANT_CREATION,  # Job category enum
                 "params": {
-                    "score_set_id": None,                    # None = filled at runtime from pipeline_params
+                    "score_set_id": None,  # None = filled at runtime from pipeline_params
                     "correlation_id": None,
                 },
-                "dependencies": [],                          # No dependencies = runs first
+                "dependencies": [],  # No dependencies = runs first
             },
             {
                 "key": "second_job",
@@ -242,13 +242,14 @@ When a job fails:
 
 ### Stalled Job Recovery
 
-The `cleanup_stalled_jobs` cron job (runs every 30 minutes) catches jobs stuck in intermediate states:
+The `cleanup_stalled_jobs` cron job (runs every 10 minutes) catches jobs stuck in intermediate states:
 
-| State | Timeout | Action |
-|-------|---------|--------|
-| `QUEUED` | 10 minutes | Fail → retry if eligible |
-| `RUNNING` | 60 minutes | Fail → retry if eligible |
-| `PENDING` (in pipeline) | 30 minutes | Fail → retry if eligible |
+| State | Stall signal | Action |
+|-------|--------------|--------|
+| `QUEUED` | Never started and absent from ARQ's Redis queue | Fail → retry if eligible |
+| `RUNNING` | `progress_updated_at` idle > 30 minutes (`PROGRESS_STALL_MINUTES`), or running > 23.5 hours (`RUNNING_TIMEOUT_MINUTES`) | Abort the ARQ attempt; once it is confirmed dead, fail → retry if eligible. An abort that cannot be confirmed leaves the job in place. |
+| `PENDING` (in pipeline) | Created > 5 minutes ago and runnable | Fail → retry if eligible |
+| Pipeline (non-terminal, no active jobs) | Created > 5 minutes ago | Re-coordinate to settle the pipeline status |
 
 ## See Also
 
