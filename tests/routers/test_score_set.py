@@ -6683,7 +6683,7 @@ def test_csv_routes_multi_batch_score_set_sends_every_row_as_the_whole_export(cl
 
 
 def test_get_score_set_scores_csv_multi_batch_score_set_reads_every_row_before_sending(
-    app_, client, session, setup_router_db
+    client, session, setup_router_db
 ):
     score_set, count = _seed_past_one_lean_batch(client, session)
 
@@ -6695,7 +6695,7 @@ def test_get_score_set_scores_csv_multi_batch_score_set_reads_every_row_before_s
         sent.append(body)
         cursor_open_while_sending.append(session.execute(text("SELECT count(*) FROM pg_cursors")).scalar_one() > 0)
 
-    _get_streamed(app_, f"/api/v1/score-sets/{score_set['urn']}/scores", on_body)
+    _get_streamed(client, f"/api/v1/score-sets/{score_set['urn']}/scores", on_body)
 
     assert cursor_open_while_sending
     assert not any(cursor_open_while_sending)
@@ -6703,7 +6703,7 @@ def test_get_score_set_scores_csv_multi_batch_score_set_reads_every_row_before_s
     assert len(rows) == count
 
 
-def test_get_score_set_scores_csv_holds_no_transaction_while_sending(app_, client, session, setup_router_db):
+def test_get_score_set_scores_csv_holds_no_transaction_while_sending(client, session, setup_router_db):
     score_set, count = _seed_past_one_lean_batch(client, session)
 
     # Backends left idle inside a transaction while each chunk was sent: the state that
@@ -6724,7 +6724,7 @@ def test_get_score_set_scores_csv_holds_no_transaction_while_sending(app_, clien
                 ).scalar_one()
             )
 
-    _get_streamed(app_, f"/api/v1/score-sets/{score_set['urn']}/scores", on_body)
+    _get_streamed(client, f"/api/v1/score-sets/{score_set['urn']}/scores", on_body)
 
     assert idle_in_transaction_while_sending
     assert not any(idle_in_transaction_while_sending)
@@ -6732,9 +6732,7 @@ def test_get_score_set_scores_csv_holds_no_transaction_while_sending(app_, clien
     assert [row["accession"] for row in rows] == [f"{score_set['urn']}#{n}" for n in range(1, count + 1)]
 
 
-def test_get_score_set_scores_csv_releases_the_build_slot_before_sending(
-    app_, client, session, setup_router_db, monkeypatch
-):
+def test_get_score_set_scores_csv_releases_the_build_slot_before_sending(client, session, setup_router_db, monkeypatch):
     score_set, _ = _seed_past_one_lean_batch(client, session)
     slots = threading.BoundedSemaphore(1)
     monkeypatch.setattr(build_limiter, "_slots", slots)
@@ -6749,7 +6747,7 @@ def test_get_score_set_scores_csv_releases_the_build_slot_before_sending(
             slots.release()
         slot_free_while_sending.append(free)
 
-    _get_streamed(app_, f"/api/v1/score-sets/{score_set['urn']}/scores", on_body)
+    _get_streamed(client, f"/api/v1/score-sets/{score_set['urn']}/scores", on_body)
 
     assert slot_free_while_sending
     assert all(slot_free_while_sending)
