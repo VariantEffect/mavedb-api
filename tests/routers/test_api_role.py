@@ -68,6 +68,9 @@ def api_role_client(app_, client, login_as):
     app_.dependency_overrides[require_current_user] = override_user
     yield client
     api_session.close()
+    # Every test shares the app, so a stand-in left here would sign later tests in through a closed session.
+    for dependency in (get_db, get_current_user, require_current_user):
+        app_.dependency_overrides.pop(dependency, None)
 
 
 def _add_legacy_keyword(session, record) -> None:
