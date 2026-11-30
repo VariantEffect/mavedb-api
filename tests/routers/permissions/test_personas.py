@@ -1,4 +1,11 @@
+# ruff: noqa: E402
 """The persona tripwire: every role a user can hold has a canary persona acting with it (#810)."""
+
+import pytest
+
+arq = pytest.importorskip("arq")
+cdot = pytest.importorskip("cdot")
+fastapi = pytest.importorskip("fastapi")
 
 from mavedb.models.enums.contribution_role import ContributionRole
 from mavedb.models.enums.user_role import UserRole

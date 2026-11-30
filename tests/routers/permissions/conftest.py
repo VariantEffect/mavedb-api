@@ -1,7 +1,5 @@
 import pytest
 
-from tests.routers.permissions.canary import plant_canary
-
 
 @pytest.fixture
 def canary(
@@ -17,6 +15,9 @@ def canary(
     make_collection_member,
 ):
     """The planted canary, with a client for each persona."""
+    # Imported here because the canary needs the server extras, and pytest loads this file without them.
+    from tests.routers.permissions.canary import plant_canary
+
     return plant_canary(
         session,
         data_provider,
