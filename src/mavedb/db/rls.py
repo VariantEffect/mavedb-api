@@ -139,9 +139,9 @@ RELATIONS: dict[str, Relation] = {
     "experiment_keywords": CARVE_OUT,
     "experiment_set_keywords": CARVE_OUT,
     # Only the worker and operator scripts read these. A route that needs one adds a policy and moves it.
-    "annotation_event": WORKER_ONLY,
+    "annotation_status": WORKER_ONLY,
     "variant_annotation_status": WORKER_ONLY,
-    "v_current_annotation_events": WORKER_ONLY,
+    "v_annotation_status_current": WORKER_ONLY,
     # No route reads it yet. It's security_invoker (#809), so a route that needs it can make it GUARDED.
     "v_variant_annotations": WORKER_ONLY,
     # Alembic's record of the schema's revision. Only migrations, running as the owner, read or write it.
