@@ -20,10 +20,11 @@ from mavedb.db.rls import API_ROLE
 from mavedb.deps import get_db
 from mavedb.lib.authentication import UserData, get_current_user
 from mavedb.lib.authorization import require_current_user
-from mavedb.models.annotation_event import AnnotationEvent
+from mavedb.models.annotation_status import AnnotationStatus
 from mavedb.models.enums.annotation_type import AnnotationType
 from mavedb.models.enums.disposition import Disposition
 from mavedb.models.enums.sequence_level import SequenceLevel
+from mavedb.models.enums.status_kind import StatusKind
 from mavedb.models.experiment import Experiment as ExperimentDbModel
 from mavedb.models.legacy_keyword import LegacyKeyword
 from mavedb.models.mapped_variant import MappedVariant
@@ -86,8 +87,9 @@ def test_delete_score_set_as_api_role_deletes_through_its_cascades(
     db_score_set = session.scalars(select(ScoreSetDbModel).where(ScoreSetDbModel.urn == score_set["urn"])).one()
     variant_ids = [variant.id for variant in db_score_set.variants]
     session.add(
-        AnnotationEvent(
+        AnnotationStatus(
             annotation_type=AnnotationType.VRS_MAPPING,
+            kind=StatusKind.OUTCOME,
             variant_id=variant_ids[0],
             disposition=Disposition.PRESENT,
             reason="mapped",
@@ -102,7 +104,7 @@ def test_delete_score_set_as_api_role_deletes_through_its_cascades(
     session.expire_all()
     assert not session.scalars(select(Variant).where(Variant.id.in_(variant_ids))).first()
     assert not session.scalars(select(MappedVariant).where(MappedVariant.variant_id.in_(variant_ids))).first()
-    assert not session.scalars(select(AnnotationEvent).where(AnnotationEvent.variant_id.in_(variant_ids))).first()
+    assert not session.scalars(select(AnnotationStatus).where(AnnotationStatus.variant_id.in_(variant_ids))).first()
 
 
 @pytest.mark.integration

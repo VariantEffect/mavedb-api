@@ -140,9 +140,9 @@ RELATIONS: dict[str, Relation] = {
     "experiment_keywords": CARVE_OUT,
     "experiment_set_keywords": CARVE_OUT,
     # Only the worker and operator scripts read these. A route that needs one adds a policy and moves it.
-    "annotation_event": WORKER_ONLY,
+    "annotation_status": WORKER_ONLY,
     "variant_annotation_status": WORKER_ONLY,
-    "v_current_annotation_events": WORKER_ONLY,
+    "v_annotation_status_current": WORKER_ONLY,
     # No route reads it yet. It can become GUARDED once #809 makes it security_invoker; until then it would
     # read its tables as the owner, past their policies.
     "v_variant_annotations": WORKER_ONLY,

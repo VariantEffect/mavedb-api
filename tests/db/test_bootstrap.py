@@ -367,12 +367,12 @@ class TestBootstrapParts:
             setup(conn)
             conn.execute(text(f"SET LOCAL ROLE {OWNER_ROLE}"))
             conn.execute(text("CREATE TABLE licenses (id serial PRIMARY KEY)"))
-            conn.execute(text("CREATE TABLE annotation_event (id serial PRIMARY KEY)"))
+            conn.execute(text("CREATE TABLE annotation_status (id serial PRIMARY KEY)"))
             conn.execute(text("CREATE TABLE widgets (id serial PRIMARY KEY)"))
             conn.execute(text("CREATE FUNCTION unlisted() RETURNS int LANGUAGE sql AS 'SELECT 1'"))
             # Stray grants, as a migration or an operator could leave them.
             conn.execute(text("GRANT SELECT ON widgets TO PUBLIC"))
-            conn.execute(text(f"GRANT ALL ON annotation_event TO {fresh_api_role}"))
+            conn.execute(text(f"GRANT ALL ON annotation_status TO {fresh_api_role}"))
             conn.execute(text(f"GRANT TRUNCATE ON licenses TO {WORKER_ROLE}"))
             conn.execute(text(f"GRANT EXECUTE ON FUNCTION unlisted() TO PUBLIC, {fresh_api_role}"))
         with engine.begin() as conn:
@@ -386,7 +386,7 @@ class TestBootstrapParts:
         dml = {(role, p) for role in (fresh_api_role, WORKER_ROLE) for p in TABLE_PRIVILEGES}
         assert grants["licenses"] == dml
         assert grants["licenses_id_seq"] == {(r, p) for r in (fresh_api_role, WORKER_ROLE) for p in ("USAGE", "SELECT")}
-        assert grants["annotation_event"] == {(WORKER_ROLE, p) for p in TABLE_PRIVILEGES}
+        assert grants["annotation_status"] == {(WORKER_ROLE, p) for p in TABLE_PRIVILEGES}
         assert "widgets" not in grants
         assert "widgets_id_seq" not in grants
         assert "unlisted" not in function_grants
