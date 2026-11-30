@@ -7,7 +7,7 @@ step, which runs in the same transaction, lets ``mavedb_worker`` execute it. Kee
 ``REFRESH_MAT_VIEWS_FUNCTION`` in ``mavedb.db.view``.
 
 Revision ID: 4b8e2c7d1f3a
-Revises: 020b7e003efd
+Revises: 4cb129146996
 Create Date: 2026-11-06
 
 """
@@ -16,7 +16,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision = "4b8e2c7d1f3a"
-down_revision = "020b7e003efd"
+down_revision = "4cb129146996"
 branch_labels = None
 depends_on = None
 
