@@ -45,6 +45,7 @@ from mavedb.models.gnomad_variant import GnomADVariant as GnomADVariantDbModel
 from mavedb.models.job_run import JobRun
 from mavedb.models.mapping_record import MappingRecord
 from mavedb.models.pipeline import Pipeline
+from mavedb.models.publication_identifier import PublicationIdentifier
 from mavedb.models.score_calibration import ScoreCalibration as ScoreCalibrationDbModel
 from mavedb.models.score_set import ScoreSet as ScoreSetDbModel
 from mavedb.models.variant import Variant as VariantDbModel
@@ -3163,6 +3164,61 @@ def test_search_public_score_sets_match(session, data_provider, client, setup_ro
     assert response.json()["numScoreSets"] == 1
     assert len(response.json()["scoreSets"]) == 1
     assert response.json()["scoreSets"][0]["title"] == score_set["title"]
+
+
+def _publish_score_set_citing_author(session, data_provider, client, data_files, author_name):
+    """Publish a score set whose only link to `author_name` is the publication it cites."""
+    experiment = create_experiment(client)
+    score_set = create_seq_score_set(
+        client,
+        experiment["urn"],
+        update={"primaryPublicationIdentifiers": [{"identifier": TEST_PUBMED_IDENTIFIER, "dbName": "PubMed"}]},
+    )
+    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+
+    publication = session.scalars(
+        select(PublicationIdentifier).where(PublicationIdentifier.identifier == TEST_PUBMED_IDENTIFIER)
+    ).one()
+    publication.authors = [{"name": author_name, "primary": True}]
+    session.commit()
+
+    with patch.object(arq.ArqRedis, "enqueue_job", return_value=None):
+        return publish_score_set(client, score_set["urn"])
+
+
+# An invalid regex only errors once it is evaluated against an author's name, so each case needs a cited author.
+@pytest.mark.parametrize("search_text", ['"C1q"', "(+)-ABA", "a\\", "[abc", "*"])
+def test_search_public_score_sets_accepts_quote_and_regex_characters(
+    session, data_provider, client, setup_router_db, data_files, search_text
+):
+    _publish_score_set_citing_author(session, data_provider, client, data_files, "Jane Smith")
+
+    response = client.post("/api/v1/score-sets/search", json={"text": search_text})
+
+    assert response.status_code == 200
+    assert response.json()["scoreSets"] == []
+
+
+def test_search_public_score_sets_matches_publication_author(
+    session, data_provider, client, setup_router_db, data_files
+):
+    score_set = _publish_score_set_citing_author(session, data_provider, client, data_files, "Jane Smith")
+
+    response = client.post("/api/v1/score-sets/search", json={"text": "smith"})
+
+    assert response.status_code == 200
+    assert [item["urn"] for item in response.json()["scoreSets"]] == [score_set["urn"]]
+
+
+def test_search_public_score_sets_matches_publication_author_literally(
+    session, data_provider, client, setup_router_db, data_files
+):
+    _publish_score_set_citing_author(session, data_provider, client, data_files, "Jane Smith")
+
+    response = client.post("/api/v1/score-sets/search", json={"text": "s...h"})
+
+    assert response.status_code == 200
+    assert response.json()["scoreSets"] == []
 
 
 def test_cannot_search_public_score_sets_with_published_false(

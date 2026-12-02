@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from mavedb.lib.collections import readable_official_collections
 from mavedb.lib.logging.context import logging_context, save_to_logging_context
 from mavedb.lib.permissions import Action
+from mavedb.lib.publications import publication_author_name_contains
 from mavedb.lib.score_sets import find_superseded_score_set_tail
 from mavedb.lib.types.authentication import UserData
 from mavedb.models.contributor import Contributor
@@ -78,12 +79,7 @@ def search_experiments(
                 Experiment.publication_identifiers.any(
                     func.lower(PublicationIdentifier.publication_journal).icontains(lower_search_text)
                 ),
-                Experiment.publication_identifiers.any(
-                    func.jsonb_path_exists(
-                        PublicationIdentifier.authors,
-                        f"""$[*].name ? (@ like_regex "{lower_search_text}" flag "i")""",
-                    )
-                ),
+                Experiment.publication_identifiers.any(publication_author_name_contains(lower_search_text)),
             )
         )
 
