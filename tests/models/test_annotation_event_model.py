@@ -101,3 +101,28 @@ class TestSubjectConstraint:
                 reason="mapped",
             ),
         )
+
+    def test_pre_mapped_vrs_variant_subject_event_inserts(self, session, setup_lib_db_with_variant, job_run):
+        event = AnnotationEvent(
+            annotation_type=AnnotationType.PRE_MAPPED_VRS,
+            variant_id=setup_lib_db_with_variant.id,
+            disposition=Disposition.PRESENT,
+            reason="created",
+            job_run_id=job_run.id,
+            score_set_id=setup_lib_db_with_variant.score_set_id,
+        )
+        session.add(event)
+        session.commit()
+        assert event.id is not None
+        assert event.allele_id is None
+
+    def test_pre_mapped_vrs_with_allele_id_rejected(self, session, allele):
+        _expect_rejected(
+            session,
+            AnnotationEvent(
+                annotation_type=AnnotationType.PRE_MAPPED_VRS,
+                allele_id=allele.id,
+                disposition=Disposition.PRESENT,
+                reason="created",
+            ),
+        )

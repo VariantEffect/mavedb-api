@@ -769,6 +769,34 @@ class TestGetVariantCsv:
         assert rows[0]["clingen.clingen_allele_id"] == "NA"
         assert rows[0]["gnomad.gnomad_af"] == "NA"
 
+    def test_unmapped_variant_still_reports_its_minted_pre_mapped_vrs_id(self, session, setup_lib_db_with_variant):
+        """mavedb.pre_mapped_vrs_id is minted onto the variant (#872), so it is filled for a variant with
+        no mapping record at all, while the namespace's mapping-sourced columns stay NA."""
+        variant = setup_lib_db_with_variant
+        variant.pre_mapped_vrs_digest = "ga4gh:VA.minted"
+        session.add(variant)
+        session.commit()
+
+        rows = _parse_csv(get_variant_csv(session, variant.urn, namespaces=["mavedb"]))
+
+        assert rows[0]["mavedb.pre_mapped_vrs_id"] == "ga4gh:VA.minted"
+        assert rows[0]["mavedb.post_mapped_vrs_id"] == "NA"
+
+    def test_mapped_variant_reports_the_minted_pre_mapped_vrs_id_not_the_mappers(
+        self, session, setup_lib_db_with_mapped_variant
+    ):
+        """The column reads the variant's minted digest; the mapper's own pre-mapped digest on the
+        record is mapping history and is not what this column reports."""
+        mapped_variant = setup_lib_db_with_mapped_variant
+        variant = mapped_variant.variant
+        variant.pre_mapped_vrs_digest = "ga4gh:VA.minted"
+        _live_mapping_record(session, mapped_variant.variant_id).vrs_digest = "ga4gh:VA.the-mappers"
+        session.commit()
+
+        rows = _parse_csv(get_variant_csv(session, variant.urn, namespaces=["mavedb"]))
+
+        assert rows[0]["mavedb.pre_mapped_vrs_id"] == "ga4gh:VA.minted"
+
     def test_unmapped_variant_respects_requested_namespaces(self, session, setup_lib_db_with_variant):
         variant = setup_lib_db_with_variant
 
@@ -890,6 +918,19 @@ class TestComputeAvailableCsvNamespaces:
         namespaces = [entry.namespace for entry in available_score_set_csv_namespaces(session, score_set)]
 
         assert "score_set" in namespaces
+        assert not {"vep", "gnomad", "clingen", "mavedb"} & set(namespaces)
+
+    def test_unmapped_but_minted_score_set_offers_mavedb_alone(self, session, setup_lib_db_with_variant):
+        """mavedb carries pre_mapped_vrs_id, which is minted onto the variant (#872), so it has
+        something to serve without any mapping. The other mapping-backed namespaces do not."""
+        variant = setup_lib_db_with_variant
+        variant.pre_mapped_vrs_digest = "ga4gh:VA.minted"
+        session.add(variant)
+        session.commit()
+
+        namespaces = [entry.namespace for entry in available_score_set_csv_namespaces(session, variant.score_set)]
+
+        assert "mavedb" in namespaces
         assert not {"vep", "gnomad", "clingen"} & set(namespaces)
 
     def test_relationship_is_never_offered(self, session, setup_lib_db_with_mapped_variant):

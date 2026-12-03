@@ -133,6 +133,7 @@ Columns are grouped by a namespace prefix. The groups below always appear:
 | `mavedb.post_mapped_hgvs_p` | Post-mapped protein HGVS (p. notation) |
 | `mavedb.post_mapped_hgvs_at_assay_level` | Post-mapped HGVS at the assay reference level (transcript or protein) |
 | `mavedb.post_mapped_vrs_id` | GA4GH VRS identifier for the post-mapped allele (e.g. `ga4gh:VA.n9ax-9x6gOC0OEt73VMYqCBfqfxG1XUH`) |
+| `mavedb.pre_mapped_vrs_id` | GA4GH VRS identifier for the pre-mapped allele — the variant as submitted, on the target's own reference sequence. Join to `pre_mapped.id` in `vrs/{urn}.vrs.ndjson` |
 | `vep.vep_functional_consequence` | VEP functional consequence term (e.g. `missense_variant`) |
 | `gnomad.gnomad_af` | gnomAD allele frequency (allele count ÷ allele number) |
 | `gnomad.gnomad_ac` | gnomAD allele count — chromosomes observed carrying the allele |
@@ -151,6 +152,13 @@ A coding change across an exon junction (a codon split by an intron) has no sing
 Score sets assayed at the protein level fill only `mavedb.post_mapped_hgvs_p`: a protein change has
 no single coding or genomic encoding. gnomAD and ClinVar are nucleotide-level resources, so the `gnomad.*`
 and `clinvar.*` columns are `NA` for protein-level variants.
+
+`mavedb.pre_mapped_vrs_id` is the one column in this group that does not come from the mapping pipeline.
+MaveDB mints a pre-mapped VRS allele for every variant directly from the depositor's own HGVS, on the
+target's own reference sequence, independently of whether the variant was ever placed on a genomic or
+transcript reference. It is therefore populated for variants whose `mavedb.post_mapped_*` columns are all
+`NA`, and it is `NA` only where the submitted HGVS has no VRS allele to mint — a wild-type or synonymous
+sentinel, a frameshift, or a target whose reference sequence could not be resolved.
 
 Two further groups vary by score set, because they exist only where MaveDB holds the underlying data.
 Read the header rather than assuming a fixed column set.
@@ -205,7 +213,7 @@ sequence, carrying the GA4GH molecular objects for that variant and nothing else
 | Field | Description |
 |-------|-------------|
 | `variant_urn` | URN of the source variant — use this to join with `accession` in the CSV files |
-| `pre_mapped` | VRS object using coordinates on the assay's own reference sequence (transcript or protein accession) |
+| `pre_mapped` | VRS object for the variant as submitted, using coordinates on the assay's own reference sequence (transcript or protein accession) |
 | `post_mapped` | VRS object for the measured allele, lifted to a genomic or transcript reference |
 | `categorical_variant` | GA4GH Cat-VRS `CategoricalVariant`, anchored on the measured allele with the derived alleles as members |
 
@@ -221,9 +229,15 @@ gnomAD release it was matched in as `coding.systemVersion`. Mappings are sorted 
 `coding.code`. They carry identifiers only; frequencies and classifications are in
 `csv/{urn}.annotations.csv`. A variant the pipeline could
 not place carries no reference coordinates and is omitted from this file, so every line carries a non-null
-`post_mapped` and the line count equals the number of variants with reference coordinates. `pre_mapped` is
-`null` where no assay-frame VRS was recorded, and `categorical_variant` is `null` where the stored VRS
-could not be resolved to a GA4GH object.
+`post_mapped` and the line count equals the number of variants with reference coordinates.
+`categorical_variant` is `null` where the stored VRS could not be resolved to a GA4GH object.
+
+`pre_mapped` is minted by MaveDB from the depositor's own HGVS, on the target's own reference sequence,
+rather than coming from the mapping pipeline. The two sit in the same coordinate frame, but a pre-mapped
+object now exists for every variant with a mintable submitted HGVS, including variants the pipeline never
+placed. It is `null` only where there is no VRS allele to mint: a wild-type or synonymous sentinel, a
+frameshift, or a target whose reference sequence could not be resolved. Its `id` is the same identifier as
+`mavedb.pre_mapped_vrs_id` in `csv/{urn}.annotations.csv`.
 
 Unlike `va/{urn}.va.ndjson`, nothing here is derived from a score calibration, so no part of this file is
 withheld on calibration-visibility grounds.
@@ -387,6 +401,10 @@ score_set = next(
 - `preMapped` VRS objects reference the assay's input sequence (a transcript or protein accession).
   `postMapped` VRS objects are remapped to the **GRCh38** reference genome. Do not compare
   coordinates between `preMapped` and `postMapped` directly.
+- The pre-mapped VRS in `vrs/{urn}.vrs.ndjson` and `mavedb.pre_mapped_vrs_id` is **minted by MaveDB from
+  the submitted HGVS**, not produced by the mapping pipeline, and does not depend on a variant having been
+  mapped. The legacy `mapped/{urn}.mapped-variants.json` still carries the pipeline's own `preMapped`, so
+  the two files can disagree for a variant mapped before the change. Prefer the minted one.
 - Assay-level HGVS strings (`hgvs_nt`, `hgvs_pro`, `hgvs_splice`) are in **MAVE-HGVS format**, a
   constrained community convention that may not parse with a standard HGVS library.
 - Score values are **not normalized** across score sets. Each score set defines its own scale,

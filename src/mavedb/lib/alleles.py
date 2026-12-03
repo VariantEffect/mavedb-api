@@ -131,8 +131,11 @@ def find_variants_by_vrs_identifier(
     * a deduplicated allele's ``vrs_digest`` (the reference-level, post-mapped variation), walking
       ``Allele → MappingRecordAllele → MappingRecord → Variant``. Alleles are shared across variants and
       score sets, so one identifier can resolve to several variants; each is paired with the matched allele.
-    * a mapping record's ``vrs_digest`` (the pre-mapped variation on the submitted target sequence). Each
-      such variant is paired with its measured (authoritative) allele, or ``None`` when it did not map.
+    * a variant's own ``pre_mapped_vrs_digest`` (the minted pre-mapped variation on the submitted target
+      sequence). Each such variant is paired with its measured (authoritative) allele, or ``None`` when it
+      did not map — a variant the mapper never reached is still findable by its minted identifier (#872).
+      The mapper's own ``MappingRecord.vrs_digest`` is deliberately not matched, so each variant has one
+      pre-mapped identifier rather than two; identifiers only the mapper ever produced stop resolving.
 
     The live link + record set (``valid_to IS NULL`` / ``as_of``) is used to filter results. Returns distinct
     ``(variant, allele)`` pairs ordered by score set, then variant number, then allele. Include an ``as_of``
@@ -150,10 +153,16 @@ def find_variants_by_vrs_identifier(
         # Callers check read permission on each match's score set; load them here rather than one per match.
         .options(joinedload(Variant.score_set))
     )
+    # Driven from the variant, not the mapping record: the minted digest is a column on the variant, so
+    # an unmapped variant has to survive the walk to its (absent) allele. as_of still reconstructs the
+    # mapping layer it joins through; the minted columns themselves have no history.
     pre_mapped = (
         select(Variant, Allele)
-        .select_from(MappingRecord)
-        .join(Variant, Variant.id == MappingRecord.variant_id)
+        .select_from(Variant)
+        .outerjoin(
+            MappingRecord,
+            and_(MappingRecord.variant_id == Variant.id, MappingRecord.live_at(as_of)),
+        )
         .outerjoin(
             MappingRecordAllele,
             and_(
@@ -163,8 +172,7 @@ def find_variants_by_vrs_identifier(
             ),
         )
         .outerjoin(Allele, Allele.id == MappingRecordAllele.allele_id)
-        .where(MappingRecord.vrs_digest == identifier)
-        .where(MappingRecord.live_at(as_of))
+        .where(Variant.pre_mapped_vrs_digest == identifier)
         .options(joinedload(Variant.score_set))
     )
 

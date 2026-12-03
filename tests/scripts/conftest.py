@@ -22,6 +22,7 @@ from mavedb.models.score_set import ScoreSet
 from mavedb.models.target_accession import TargetAccession
 from mavedb.models.target_gene import TargetGene
 from mavedb.models.target_sequence import TargetSequence
+from mavedb.models.enums.submitted_level import SubmittedLevel
 from mavedb.models.taxonomy import Taxonomy
 from mavedb.models.user import User
 from mavedb.models.variant import Variant
@@ -355,6 +356,11 @@ def make_dump_score_set(session, sample_user, dump_experiment, dump_licenses, du
                 urn=f"{urn}#{index}",
                 score_set_id=score_set.id,
                 hgvs_nt=f"c.{index}A>G",
+                # The minted pre-mapped VRS the dump and the detail surfaces now serve (#872). Distinct
+                # per variant so an artifact reading the wrong row is visible.
+                submitted_level=SubmittedLevel.coding,
+                pre_mapped_vrs={"type": "Allele", "id": f"ga4gh:VA.minted-{counter['n']}-{index}"},
+                pre_mapped_vrs_digest=f"ga4gh:VA.minted-{counter['n']}-{index}",
                 data={
                     "score_data": dict(score_data),
                     "count_data": {column: index for column in count_columns},

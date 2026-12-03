@@ -584,6 +584,18 @@ class TestVrsNdjson:
         assert record["post_mapped"]["type"] == "Allele"
         assert record["categorical_variant"]["type"] == "CategoricalVariant"
 
+    def test_pre_mapped_is_the_variants_minted_vrs(self, session, make_dump_score_set):
+        """Served from the variant's own minted column (#872), not the mapping record's — the line
+        count is unchanged, only what each line carries."""
+        score_set = make_dump_score_set(variant_scores=({"score": 1.0}, {"score": 2.0}))
+
+        records = _vrs_records(session, score_set)
+
+        assert len(records) == 2
+        assert [record["pre_mapped"]["id"] for record in records] == [
+            variant.pre_mapped_vrs_digest for variant in sorted(score_set.variants, key=lambda v: v.urn)
+        ]
+
     def test_an_unplaceable_variant_is_omitted(self, session, make_dump_score_set):
         """An unplaceable variant has a `MappingRecord` but no allele, and every field here is
         allele-derived, so it contributes no line rather than a line of nulls."""

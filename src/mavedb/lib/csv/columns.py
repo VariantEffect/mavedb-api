@@ -164,22 +164,22 @@ def variant_to_csv_row(
         if spec is None:
             continue
 
-        source: Any
-        # Only the parameterized namespaces carry a distinct datum per namespace.
+        # Only the parameterized namespaces carry a distinct datum per namespace; slot this one's in so
+        # the per-column lookup below can treat every source the same way.
         if spec.source is RowSource.CLINVAR_ENTRY:
-            source = (clinvar_data_by_ns or {}).get(namespace)
+            row_sources[RowSource.CLINVAR_ENTRY] = (clinvar_data_by_ns or {}).get(namespace)
         elif spec.source is RowSource.ANNOTATION:
-            source = (annotations_by_ns or {}).get(namespace)
-        else:
-            source = row_sources[spec.source]
+            row_sources[RowSource.ANNOTATION] = (annotations_by_ns or {}).get(namespace)
 
         for column_key in column_keys:
             resolver = spec.resolver(column_key)
             if resolver is None:
                 raise ValueError(f"unrecognized {namespace} column: {column_key}")
 
+            # Per column, not per namespace: mavedb.pre_mapped_vrs_id reads off the variant while the
+            # rest of that namespace reads off the mapping (#872).
             row[_format_column_key(namespace, column_key, namespaced=namespaced)] = _value_or_na(
-                resolver(source), na_rep
+                resolver(row_sources[spec.source_for(column_key)]), na_rep
             )
 
     return row

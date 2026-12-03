@@ -75,6 +75,13 @@ class CsvNamespaceSpec:
     source: RowSource
     """Which per-row datum the resolvers are called with."""
 
+    column_sources: Optional[dict[str, RowSource]] = None
+    """Per-column overrides of ``source``, for a namespace whose columns don't all read off one datum.
+
+    ``mavedb`` is otherwise mapping-sourced, but its ``pre_mapped_vrs_id`` is a column on the variant
+    (#872), and is served for variants the mapper never reached.
+    """
+
     resolvers: Optional[dict[str, Callable]] = None
     """Column key -> how to read it off *source*. None means the columns are not known ahead of time and
     are read by key, which is how a score set's own score and count columns work."""
@@ -115,6 +122,12 @@ class CsvNamespaceSpec:
             return [column for column in available if column != REQUIRED_SCORE_COLUMN]
 
         return available
+
+    def source_for(self, column_key: str) -> RowSource:
+        """The datum *column_key*'s resolver is called with: its own override, or the namespace's."""
+        if self.column_sources is not None:
+            return self.column_sources.get(column_key, self.source)
+        return self.source
 
     def resolver(self, column_key: str) -> Optional[Callable]:
         """How to read *column_key* off a row, or None if it is read by key rather than by resolver."""
@@ -167,7 +180,11 @@ _NAMESPACE_SPECS: dict[str, CsvNamespaceSpec] = {
             "post_mapped_hgvs_c": _optional(attrgetter("hgvs_c")),
             "post_mapped_hgvs_at_assay_level": _optional(attrgetter("hgvs_assay_level")),
             "post_mapped_vrs_id": _optional(attrgetter("vrs_digest")),
+            "pre_mapped_vrs_id": _optional(attrgetter("pre_mapped_vrs_digest")),
         },
+        # pre_mapped_vrs_id is minted onto the variant itself, so it is present for variants with no
+        # mapping at all; the rest of this namespace stays mapping-sourced.
+        column_sources={"pre_mapped_vrs_id": RowSource.VARIANT},
         needs_mappings=True,
     ),
     CsvNamespace.VEP: CsvNamespaceSpec(

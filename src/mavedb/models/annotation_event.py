@@ -37,6 +37,7 @@ VARIANT_SUBJECT_TYPES = (
     AnnotationType.CROSS_LEVEL_TRANSLATION.value,
     AnnotationType.VARIANT_TRANSLATION.value,
     AnnotationType.LDH_SUBMISSION.value,
+    AnnotationType.PRE_MAPPED_VRS.value,
 )
 """annotation_type values whose subject is the variant (variant_id set, allele_id null)"""
 

@@ -12,6 +12,7 @@ from mavedb.lib.mondo import MONDO_GENERIC_CODE, MONDO_GENERIC_LABEL, MONDO_SYST
 from mavedb.models.enums.acmg_criterion import ACMGCriterion
 from mavedb.models.enums.functional_classification import FunctionalClassification as FunctionalClassificationOptions
 from mavedb.models.enums.strength_of_evidence import StrengthOfEvidenceProvided
+from mavedb.models.enums.submitted_level import SubmittedLevel
 from tests.helpers.constants import (
     TEST_VALID_POST_MAPPED_VRS_ALLELE_VRS2_X,
     TEST_VALID_PRE_MAPPED_VRS_ALLELE_VRS2_X,
@@ -307,11 +308,24 @@ def create_mock_score_calibration_with_ranges(score_set=None, user=None):
 # ---------------------------------------------------------------------------
 
 
-def create_mock_variant(urn="test:variant", score=0.5, score_set=None, data=_UNSET):
+def create_mock_variant(
+    urn="test:variant",
+    score=0.5,
+    score_set=None,
+    data=_UNSET,
+    pre_mapped_vrs=_UNSET,
+    pre_mapped_vrs_digest=_UNSET,
+    submitted_level=_UNSET,
+):
     """Create a mock Variant with specified properties.
 
     ``data`` defaults to a well-formed ``score_data`` built from ``score``. Pass it explicitly to model a
     variant whose score data is absent or malformed, which ``score`` cannot express.
+
+    ``pre_mapped_vrs``, ``pre_mapped_vrs_digest`` and ``submitted_level`` are the minted columns the
+    detail, CSV, dump and LDH surfaces read (#872). Set explicitly for the same reason the ``hgvs_*``
+    fields are: an attribute left unset on a MagicMock resolves to a truthy mock, which a CSV row would
+    carry through as a mock repr.
     """
     return create_sealed_mock(
         urn=urn,
@@ -326,6 +340,11 @@ def create_mock_variant(urn="test:variant", score=0.5, score_set=None, data=_UNS
         hgvs_nt="NM_000001.1:c.1A>G",
         hgvs_pro="NP_000001.1:p.Met1Val",
         hgvs_splice=None,
+        pre_mapped_vrs=(TEST_VALID_PRE_MAPPED_VRS_ALLELE_VRS2_X if pre_mapped_vrs is _UNSET else pre_mapped_vrs),
+        pre_mapped_vrs_digest=(
+            "ga4gh:VA.KMmKMiVAhyNkUJjgPHOAMnPWtqAeAZvw" if pre_mapped_vrs_digest is _UNSET else pre_mapped_vrs_digest
+        ),
+        submitted_level=(SubmittedLevel.coding if submitted_level is _UNSET else submitted_level),
     )
 
 

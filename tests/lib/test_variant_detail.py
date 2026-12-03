@@ -27,6 +27,7 @@ from mavedb.models.clinical_control import ClinvarControl
 from mavedb.models.clinvar_allele_link import ClinvarAlleleLink
 from mavedb.models.gnomad_allele_link import GnomadAlleleLink
 from mavedb.models.gnomad_variant import GnomADVariant
+from mavedb.models.enums.submitted_level import SubmittedLevel
 from mavedb.models.mapping_record import MappingRecord
 from mavedb.models.mapping_record_allele import MappingRecordAllele
 from mavedb.models.projection_group import ProjectionGroup
@@ -63,13 +64,27 @@ def _post_mapped() -> dict:
     }
 
 
-def _variant(session, score_set, suffix, *, data=None, hgvs_nt=None, hgvs_pro=None):
+def _variant(
+    session,
+    score_set,
+    suffix,
+    *,
+    data=None,
+    hgvs_nt=None,
+    hgvs_pro=None,
+    submitted_level=None,
+    pre_mapped_vrs=None,
+    pre_mapped_vrs_digest=None,
+):
     variant = Variant(
         urn=f"{score_set.urn}#{suffix}",
         score_set_id=score_set.id,
         data=data if data is not None else TEST_MINIMAL_VARIANT["data"],
         hgvs_nt=hgvs_nt,
         hgvs_pro=hgvs_pro,
+        submitted_level=submitted_level,
+        pre_mapped_vrs=pre_mapped_vrs,
+        pre_mapped_vrs_digest=pre_mapped_vrs_digest,
         creation_date=TEST_MINIMAL_VARIANT["creation_date"],
         modification_date=TEST_MINIMAL_VARIANT["modification_date"],
     )
@@ -268,7 +283,14 @@ def test_protein_assay_targets_the_protein_frame(session, setup_lib_db_with_scor
     the coding candidate is `encodes` + `candidate` here, versus `translation_of` + `projection` for the
     protein member of a nucleotide assay."""
     score_set = setup_lib_db_with_score_set
-    variant = _variant(session, score_set, 1, hgvs_nt="c.1216G>A", hgvs_pro="p.Ala406Thr")
+    variant = _variant(
+        session,
+        score_set,
+        1,
+        hgvs_nt="c.1216G>A",
+        hgvs_pro="p.Ala406Thr",
+        submitted_level=SubmittedLevel.protein,
+    )
     record = _record(session, variant, assay_level="protein", hgvs_assay_level="NP_000537.3:p.Ala406Thr")
     measured = _allele(session, "prot-digest", level="protein", clingen_allele_id="PA9")
     coding = _allele(session, "cdna-digest", level="cdna", hgvs_c="NM_000546.6:c.1216G>A")
@@ -282,7 +304,7 @@ def test_protein_assay_targets_the_protein_frame(session, setup_lib_db_with_scor
     detail = get_variant_detail(session, variant)
 
     assert detail.assay_level == "protein"
-    assert detail.target_hgvs == "p.Ala406Thr"  # protein assay -> submitted protein string
+    assert detail.target_hgvs == "p.Ala406Thr"  # submitted at protein level -> submitted protein string
     assert detail.reference_hgvs == "NP_000537.3:p.Ala406Thr"
     assert detail.assay_level_digest == "prot-digest"
     assert detail.mode == "reverse_translation"
@@ -506,6 +528,65 @@ def test_unmapped_variant_has_null_molecular_layer(session, setup_lib_db_with_sc
     assert detail.alleles == {}
     assert detail.annotations == {}
     assert detail.is_current is True
+
+
+@pytest.mark.integration
+def test_unmapped_variant_still_carries_its_minted_pre_mapped_vrs(session, setup_lib_db_with_score_set):
+    """pre_mapped is minted onto the variant (#872), so it survives having no mapping record at all —
+    where reading it off the record left every unmapped variant with a null preMapped."""
+    score_set = setup_lib_db_with_score_set
+    minted = {"type": "Allele", "id": "ga4gh:VA.minted"}
+    variant = _variant(
+        session,
+        score_set,
+        1,
+        hgvs_nt="c.1A>T",
+        submitted_level=SubmittedLevel.coding,
+        pre_mapped_vrs=minted,
+        pre_mapped_vrs_digest="ga4gh:VA.minted",
+    )
+
+    detail = get_variant_detail(session, variant)
+
+    assert detail.assay_level is None
+    assert detail.pre_mapped == minted
+    assert detail.post_mapped is None
+
+
+@pytest.mark.integration
+def test_a_protein_fallback_mapping_still_targets_the_submitted_nucleotide_column(session, setup_lib_db_with_score_set):
+    """A DNA target whose genome alignment failed is mapped at the protein layer, but it was submitted
+    at the nucleotide level — so targetHgvs follows the submission and assayLevel stays a mapping fact
+    (#872). The target/reference toggle pairs a nucleotide target with a protein reference."""
+    score_set = setup_lib_db_with_score_set
+    variant = _variant(
+        session,
+        score_set,
+        1,
+        hgvs_nt="c.1216G>A",
+        hgvs_pro="p.Ala406Thr",
+        submitted_level=SubmittedLevel.coding,
+    )
+    _record(session, variant, assay_level="protein", hgvs_assay_level="NP_000537.3:p.Ala406Thr")
+
+    detail = get_variant_detail(session, variant)
+
+    assert detail.assay_level == "protein"
+    assert detail.target_hgvs == "c.1216G>A"
+    assert detail.reference_hgvs == "NP_000537.3:p.Ala406Thr"
+
+
+@pytest.mark.integration
+def test_a_protein_only_submission_targets_hgvs_pro(session, setup_lib_db_with_score_set):
+    """Keyed off the submission, an unmapped protein-only variant gets a targetHgvs; keyed off the
+    (absent) assay level it read the null hgvs_nt."""
+    score_set = setup_lib_db_with_score_set
+    variant = _variant(session, score_set, 1, hgvs_pro="p.Ala406Thr", submitted_level=SubmittedLevel.protein)
+
+    detail = get_variant_detail(session, variant)
+
+    assert detail.assay_level is None
+    assert detail.target_hgvs == "p.Ala406Thr"
 
 
 @pytest.mark.integration

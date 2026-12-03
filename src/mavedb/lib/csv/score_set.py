@@ -21,6 +21,7 @@ from mavedb.lib.csv.entries import (
     clinvar_namespace_entries,
     clinvar_release_namespaces,
     score_sets_have_current_mappings,
+    score_sets_have_minted_pre_mapped_vrs,
     static_namespace_entry,
 )
 from mavedb.lib.csv.fetch import fetch_variant_csv_data
@@ -117,6 +118,10 @@ def available_score_set_csv_namespaces(
             for ns in (CsvNamespace.REFERENCE_HGVS, CsvNamespace.VEP, CsvNamespace.GNOMAD, CsvNamespace.CLINGEN)
         )
         entries.extend(clinvar_namespace_entries(clinvar_release_namespaces(db, score_set_ids, as_of=as_of)))
+    elif score_sets_have_minted_pre_mapped_vrs(db, score_set_ids):
+        # Unmapped but minted: mavedb still has something to serve — pre_mapped_vrs_id comes off the
+        # variant (#872). Its other columns are mapping-sourced and render as NA for these rows.
+        entries.append(static_namespace_entry(CsvNamespace.REFERENCE_HGVS))
 
     # Every calibration the score set defines is offered, rangeless ones included.
     calibrations = db.scalars(
