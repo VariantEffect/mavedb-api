@@ -14,6 +14,7 @@ import requests.exceptions
 import sqlalchemy.exc
 from arq.constants import default_queue_name
 
+from mavedb.db.errors import MissingGrant, RowSecurityViolation
 from mavedb.lib.types.workflow import JobExecutionOutcome
 from mavedb.models.enums.job_pipeline import DependencyType, FailureCategory, JobStatus
 from mavedb.models.job_run import JobRun
@@ -29,6 +30,10 @@ logger = logging.getLogger(__name__)
 # Order matters: classify_exception() returns on the first isinstance() match, so more
 # specific types must appear before their parents (e.g. requests.Timeout before OSError).
 EXCEPTION_TO_FAILURE_CATEGORY: dict[type[Exception], FailureCategory] = {
+    # Neither should happen to the worker, whose role has every grant and a policy showing it every row,
+    # and a retry won't fix either.
+    RowSecurityViolation: FailureCategory.CONFIGURATION_ERROR,
+    MissingGrant: FailureCategory.CONFIGURATION_ERROR,
     # requests — all inherit from OSError, so these must come first to get precise categories.
     requests.exceptions.Timeout: FailureCategory.TIMEOUT,
     requests.exceptions.ConnectionError: FailureCategory.NETWORK_ERROR,
@@ -53,6 +58,17 @@ FAST_LANE_JOB_FUNCTIONS = frozenset({"start_pipeline", "create_variants_for_scor
 
 ``start_pipeline`` is included because it enqueues ``create_variants_for_score_set``; routing only the
 latter would leave a new pipeline stuck behind mapping before variant creation is ever enqueued.
+"""
+
+MAPPING_LANE_QUEUE_NAME = "arq:queue:mapping-lane"
+"""ARQ queue consumed by a single-slot worker process that makes every call to the mapper."""
+
+MAPPING_LANE_JOB_FUNCTIONS = frozenset({"map_variants_for_score_set"})
+"""Jobs that call the mapper, which aligns one score set at a time.
+
+Run from every main-worker slot, mapping jobs wait at the mapper while their time budget runs out, and each
+retry adds a request the mapper still serves. Running them one at a time keeps the budget measuring the
+mapping itself and leaves the main worker's slots to work that doesn't need the mapper.
 """
 
 
@@ -82,7 +98,11 @@ def arq_queue_name(job: JobRun) -> str:
     Every ARQ call that takes a queue name (``enqueue_job``, ``Job.status``, ``Job.abort``) must resolve it
     here; a status lookup against the wrong queue reports a queued job as ``not_found``.
     """
-    return FAST_LANE_QUEUE_NAME if job.job_function in FAST_LANE_JOB_FUNCTIONS else default_queue_name
+    if job.job_function in FAST_LANE_JOB_FUNCTIONS:
+        return FAST_LANE_QUEUE_NAME
+    if job.job_function in MAPPING_LANE_JOB_FUNCTIONS:
+        return MAPPING_LANE_QUEUE_NAME
+    return default_queue_name
 
 
 def construct_bulk_cancellation_result(reason: str) -> JobExecutionOutcome:

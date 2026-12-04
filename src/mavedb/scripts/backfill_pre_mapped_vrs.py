@@ -14,9 +14,9 @@ the whole database.
 
 The variant creation job mints a pre-mapped VRS for every new upload (#870). `migrate` does the same for
 variants that predate it, driving the same `mint_variant` and recording the same `pre_mapped_vrs`
-annotation event, so an old variant ends up indistinguishable from a freshly uploaded one apart from the
-`{"source": "backfill"}` tag on its event. No minting logic lives here: this is batching, memoization and
-event writes around the #868/#869/#870 library.
+annotation status, so an old variant ends up indistinguishable from a freshly uploaded one apart from
+the `{"source": "backfill"}` tag on its status. No minting logic lives here: this is batching, memoization
+and status writes around the #868/#869/#870 library.
 
 `verify` is the full-corpus correctness check those three issues are measured by. It reports how often the
 minted digest reproduces the mapper's `MappingRecord.vrs_digest`, split by the things that explain a
@@ -56,8 +56,7 @@ from mavedb.lib.pre_mapped_vrs import (
     minted_columns,
     submitted_level,
 )
-from mavedb.models.annotation_event import AnnotationEvent
-from mavedb.models.annotation_event_view import CurrentAnnotationEventView
+from mavedb.models.annotation_status import AnnotationStatus
 from mavedb.models.enums.annotation_type import AnnotationType
 from mavedb.models.enums.disposition import Disposition
 from mavedb.models.enums.event_reason import EventReason
@@ -73,7 +72,7 @@ from mavedb.scripts.environment import DatabaseSessionAction, script_environment
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-# Tags this run's events so `rollback` can tell them from the ones the upload path writes.
+# Tags this run's statuses so `rollback` can tell them from the ones the upload path writes.
 BACKFILL_SOURCE = "backfill"
 
 DEFAULT_BATCH_SIZE = 1000
@@ -150,7 +149,7 @@ def load_targets(db: Session, score_set_id: int) -> list[TargetSnapshot]:
 
 @dataclass
 class MintedVariant:
-    """One variant's backfill outcome: the columns to write and the event that records them."""
+    """One variant's backfill outcome: the columns to write and the status that records them."""
 
     values: dict[str, Any]
     disposition: Disposition
@@ -182,7 +181,7 @@ def mint_row(
     ``submitted_level`` is written whether or not minting succeeds — it records what was submitted, not
     what minting produced. Never raises: ``mint_variant`` already returns its failures, and anything
     raised around it (an unreadable target, a column that won't serialize) becomes the same ``failed`` /
-    ``mint_error`` event, so one bad variant can't take its batch down with it.
+    ``mint_error`` status, so one bad variant can't take its batch down with it.
     """
     metadata: dict[str, Any] = {"source": BACKFILL_SOURCE}
     try:
@@ -220,15 +219,20 @@ def pending_variants(score_set_ids: Optional[Sequence[int]], force: bool):
     Columns rather than whole entities: a production run streams millions of rows, and writing through
     Core keeps ``Variant.modification_date``'s ``onupdate`` from restamping every variant the run touches.
 
-    Without ``--force`` this is variants with no ``pre_mapped_vrs`` event — the log is append-only, so an
-    event at all means a run already reached this variant — plus any whose ``submitted_level`` is still
-    null despite having an HGVS to read one from, which is how a variant written before that column
-    existed looks.
+    Without ``--force`` this is variants with no live ``pre_mapped_vrs`` status, plus any whose
+    ``submitted_level`` is still null despite having an HGVS to read one from, which is how a variant
+    written before that column existed looks.
+
+    ``annotation_status`` supersedes rather than appends (#973), so "a run already reached this variant"
+    is "a live row exists", not "any row exists": a retired row means the variant was reached and its
+    outcome has since changed, and it is the live row that says where it stands now. Either kind counts,
+    so the check is for a live row of either ``StatusKind`` — a variant whose last check failed has a live
+    failure row and no live outcome, and must not be re-minted silently on every run.
 
     "An HGVS to read one from" is narrower than "an HGVS": a legacy ``_wt`` placeholder, or an ``o.``
     circular-genomic prefix no ``SubmittedLevel`` names, leaves the column null no matter how often it is
     minted. Matching those on ``submitted_level IS NULL`` alone would re-examine them, and write another
-    event, on every run.
+    status, on every run.
     """
     query = select(Variant.id, Variant.urn, Variant.score_set_id, Variant.hgvs_nt, Variant.hgvs_pro)
     if score_set_ids is not None:
@@ -236,10 +240,11 @@ def pending_variants(score_set_ids: Optional[Sequence[int]], force: bool):
 
     if not force:
         already_attempted = (
-            select(AnnotationEvent.id)
+            select(AnnotationStatus.id)
             .where(
-                AnnotationEvent.variant_id == Variant.id,
-                AnnotationEvent.annotation_type == AnnotationType.PRE_MAPPED_VRS.value,
+                AnnotationStatus.variant_id == Variant.id,
+                AnnotationStatus.annotation_type == AnnotationType.PRE_MAPPED_VRS.value,
+                AnnotationStatus.current,
             )
             .exists()
         )
@@ -274,7 +279,7 @@ def backfill(
     """
     targets_by_score_set: dict[int, list[TargetSnapshot]] = {}
     counts: Counter[str] = Counter()
-    events = AnnotationStatusManager(db, job_run_id=None)
+    statuses = AnnotationStatusManager(db, job_run_id=None)
     last_id = 0
 
     while True:
@@ -308,21 +313,20 @@ def backfill(
                     .values(**minted.values, modification_date=Variant.modification_date)
                 )
 
-            events.record_event(
+            statuses.report(
                 AnnotationType.PRE_MAPPED_VRS,
                 variant_id=row.id,
                 disposition=minted.disposition,
                 reason=minted.reason.value,
                 source_version=minted.source_version,
                 metadata=minted.metadata,
-                score_set_id=row.score_set_id,
             )
             counts[minted.label] += 1
             counts["examined"] += 1
             if minted.minted:
                 counts["minted"] += 1
 
-        events.flush()
+        statuses.flush()
         if commit_each:
             db.commit()
         else:
@@ -336,7 +340,7 @@ def backfill(
 @script_environment.command()
 @scope_options
 @click.option("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, show_default=True, help="Variants per batch.")
-@click.option("--force", is_flag=True, help="Re-mint variants that already have a pre_mapped_vrs event.")
+@click.option("--force", is_flag=True, help="Re-mint variants that already have a live pre_mapped_vrs status.")
 @with_database_session(pass_action=True)
 def migrate(
     db: Session,
@@ -347,7 +351,7 @@ def migrate(
     batch_size: int,
     force: bool,
 ) -> None:
-    """Mint the pre-mapped VRS of variants that predate minting, one event per variant attempted."""
+    """Mint the pre-mapped VRS of variants that predate minting, one status per variant attempted."""
     score_set_ids = resolve_scope(db, urns, collection, translated_since)
     counts = backfill(
         db,
@@ -469,7 +473,7 @@ class VerifyReport:
 
     in_scope: int = 0
     minted: int = 0
-    events: Counter[str] = field(default_factory=Counter)
+    statuses: Counter[str] = field(default_factory=Counter)
     compared: int = 0
     matched: int = 0
     splits: dict[str, dict[str, Tally]] = field(default_factory=dict)
@@ -515,21 +519,26 @@ def collect_verification(db: Session, score_set_ids: Optional[Sequence[int]]) ->
         or 0
     )
 
-    event_rows = db.execute(
+    # Live rows, not the paired view: a key can hold a live outcome and a live failure at once (#973), and
+    # both belong in the tally. disposition already separates them, since failed is exactly the failure slot.
+    status_rows = db.execute(
         _scoped(
             select(
-                CurrentAnnotationEventView.disposition,
-                CurrentAnnotationEventView.reason,
+                AnnotationStatus.disposition,
+                AnnotationStatus.reason,
                 func.count(),
             )
-            .join(Variant, Variant.id == CurrentAnnotationEventView.variant_id)
-            .where(CurrentAnnotationEventView.annotation_type == AnnotationType.PRE_MAPPED_VRS.value),
+            .join(Variant, Variant.id == AnnotationStatus.variant_id)
+            .where(
+                AnnotationStatus.annotation_type == AnnotationType.PRE_MAPPED_VRS.value,
+                AnnotationStatus.current,
+            ),
             score_set_ids,
             Variant.score_set_id,
-        ).group_by(CurrentAnnotationEventView.disposition, CurrentAnnotationEventView.reason)
+        ).group_by(AnnotationStatus.disposition, AnnotationStatus.reason)
     ).all()
-    for disposition, reason, count in event_rows:
-        report.events[f"{disposition} / {reason}"] += count
+    for disposition, reason, count in status_rows:
+        report.statuses[f"{disposition} / {reason}"] += count
 
     comparisons = _scoped(
         select(
@@ -608,7 +617,7 @@ def log_verification(report: VerifyReport) -> None:
     """Write a ``VerifyReport`` to the log, for pasting into the issue."""
     logger.info("%8d  variants in scope", report.in_scope)
     logger.info("%8d  with a minted pre-mapped VRS", report.minted)
-    for label, count in report.events.most_common():
+    for label, count in report.statuses.most_common():
         logger.info("%8d  %s", count, label)
 
     logger.info("")
@@ -665,41 +674,58 @@ def verify(
 # ---------------------------------------------------------------------------
 
 
+_BACKFILL_TAGGED = AnnotationStatus.status_metadata["source"].astext == BACKFILL_SOURCE
+"""This backfill's own statuses. ``annotation_status`` has no ``score_set_id`` — an allele-subject status is
+a shared fact, not a score set's property (#973) — so a scoped query joins through ``Variant`` instead."""
+
+
 def backfilled_variant_ids(score_set_ids: Optional[Sequence[int]]):
-    """Ids of in-scope variants this backfill wrote, keyed off its own event tag.
+    """Ids of in-scope variants this backfill wrote, keyed off its own status tag.
 
     Scoped to the tag rather than to "has a value" so a rollback never clears columns the upload path
-    (#870) wrote for a variant created after the backfill ran.
+    (#870) wrote for a variant created after the backfill ran. Retired rows count too: a tagged row the
+    upload path has since superseded still means this backfill wrote that variant's columns.
     """
     query = (
-        select(AnnotationEvent.variant_id)
+        select(AnnotationStatus.variant_id)
         .where(
-            AnnotationEvent.annotation_type == AnnotationType.PRE_MAPPED_VRS.value,
-            AnnotationEvent.variant_id.isnot(None),
-            AnnotationEvent.event_metadata["source"].astext == BACKFILL_SOURCE,
+            AnnotationStatus.annotation_type == AnnotationType.PRE_MAPPED_VRS.value,
+            AnnotationStatus.variant_id.isnot(None),
+            _BACKFILL_TAGGED,
         )
         .distinct()
     )
     if score_set_ids is not None:
-        query = query.where(AnnotationEvent.score_set_id.in_(score_set_ids))
+        query = query.where(
+            AnnotationStatus.variant_id.in_(select(Variant.id).where(Variant.score_set_id.in_(score_set_ids)))
+        )
     return query
 
 
 def undo_backfill(db: Session, score_set_ids: Optional[Sequence[int]]) -> tuple[int, int]:
-    """Clear the four columns and delete this backfill's events. Returns ``(variants, events)``."""
+    """Clear the four columns and delete this backfill's statuses. Returns ``(variants, statuses)``.
+
+    Deletes rather than retires. ``annotation_status`` supersedes in normal operation (#973), but this
+    command's contract is "as if the run never happened", and a retired tombstone would still read as a
+    check that was made. Both the live and any retired tagged rows go.
+
+    One limitation, for a ``--force`` run only: where the backfill superseded an existing status, deleting
+    its rows leaves the predecessor retired rather than reviving it, so the key reads as never checked
+    until the next ``migrate`` run re-mints it. A normal run cannot hit this, since it only visits
+    variants with no live status.
+    """
     variant_ids = list(db.scalars(backfilled_variant_ids(score_set_ids)))
     if not variant_ids:
         return 0, 0
 
-    tagged = AnnotationEvent.event_metadata["source"].astext == BACKFILL_SOURCE
     deleted = (
         db.scalar(
             select(func.count())
-            .select_from(AnnotationEvent)
+            .select_from(AnnotationStatus)
             .where(
-                AnnotationEvent.annotation_type == AnnotationType.PRE_MAPPED_VRS.value,
-                AnnotationEvent.variant_id.in_(variant_ids),
-                tagged,
+                AnnotationStatus.annotation_type == AnnotationType.PRE_MAPPED_VRS.value,
+                AnnotationStatus.variant_id.in_(variant_ids),
+                _BACKFILL_TAGGED,
             )
         )
         or 0
@@ -718,10 +744,10 @@ def undo_backfill(db: Session, score_set_ids: Optional[Sequence[int]]) -> tuple[
         )
     )
     db.execute(
-        delete(AnnotationEvent).where(
-            AnnotationEvent.annotation_type == AnnotationType.PRE_MAPPED_VRS.value,
-            AnnotationEvent.variant_id.in_(variant_ids),
-            tagged,
+        delete(AnnotationStatus).where(
+            AnnotationStatus.annotation_type == AnnotationType.PRE_MAPPED_VRS.value,
+            AnnotationStatus.variant_id.in_(variant_ids),
+            _BACKFILL_TAGGED,
         )
     )
     db.flush()
@@ -738,18 +764,18 @@ def rollback(
     collection: Optional[str],
     translated_since: Optional[datetime],
 ) -> None:
-    """Undo a ``migrate`` run: clear the minted columns and delete the events it tagged."""
+    """Undo a ``migrate`` run: clear the minted columns and delete the statuses it tagged."""
     score_set_ids = resolve_scope(db, urns, collection, translated_since)
     pending = len(list(db.scalars(backfilled_variant_ids(score_set_ids))))
 
     click.confirm(
         f"Clear pre_mapped_vrs, pre_mapped_vrs_digest, pre_mapped_vrs_version and submitted_level on "
-        f"{pending} variant(s), and delete their backfill events?",
+        f"{pending} variant(s), and delete their backfill statuses?",
         abort=True,
     )
 
     cleared, deleted = undo_backfill(db, score_set_ids)
-    logger.info("Cleared %d variant(s) and deleted %d backfill event(s).", cleared, deleted)
+    logger.info("Cleared %d variant(s) and deleted %d backfill status(es).", cleared, deleted)
 
 
 if __name__ == "__main__":

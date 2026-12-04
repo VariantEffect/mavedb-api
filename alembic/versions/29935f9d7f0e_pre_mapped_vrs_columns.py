@@ -11,18 +11,19 @@ build it by hand first, which makes this migration's index creation a no-op:
     CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_variants_pre_mapped_vrs_digest ON variants (pre_mapped_vrs_digest);
 
 Revision ID: 29935f9d7f0e
-Revises: 6987f253e02a
+Revises: 4cb129146996
 Create Date: 2026-09-18 11:33:50.530384
 
 """
 
-from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
+from alembic import op
+
 # revision identifiers, used by Alembic.
 revision = "29935f9d7f0e"
-down_revision = "6987f253e02a"
+down_revision = "4cb129146996"
 branch_labels = None
 depends_on = None
 

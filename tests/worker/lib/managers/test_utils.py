@@ -7,19 +7,22 @@ pytest.importorskip("arq")
 from unittest.mock import Mock
 
 from arq.constants import default_queue_name
+from sqlalchemy.exc import DBAPIError
 
 from mavedb.lib.types.workflow import JobExecutionOutcome
 from mavedb.models.enums.job_pipeline import DependencyType, FailureCategory, JobStatus
+from mavedb.models.job_run import JobRun
 from mavedb.worker.lib.managers.constants import (
     ACTIVE_JOB_STATUSES,
     COMPLETED_JOB_STATUSES,
+    RETRYABLE_FAILURE_CATEGORIES,
     RETRYABLE_JOB_STATUSES,
     STARTABLE_JOB_STATUSES,
     TERMINAL_JOB_STATUSES,
 )
-from mavedb.models.job_run import JobRun
 from mavedb.worker.lib.managers.utils import (
     FAST_LANE_QUEUE_NAME,
+    MAPPING_LANE_QUEUE_NAME,
     arq_queue_name,
     classify_exception,
     construct_bulk_cancellation_result,
@@ -156,6 +159,22 @@ class TestClassifyException:
     def test_generic_exception_returns_unknown(self):
         assert classify_exception(Exception("generic")) == FailureCategory.UNKNOWN
 
+    @pytest.mark.parametrize(
+        "form",
+        ["row_security", "on_conflict", "missing_grant", "missing_sequence_grant"],
+        ids=["row_security", "on_conflict", "missing_grant", "missing_sequence_grant"],
+    )
+    def test_classify_exception_insufficient_privilege_returns_non_retryable_configuration_error(
+        self, raise_insufficient_privilege, form
+    ):
+        with pytest.raises(DBAPIError) as excinfo:
+            raise_insufficient_privilege(form)
+
+        category = classify_exception(excinfo.value)
+
+        assert category == FailureCategory.CONFIGURATION_ERROR
+        assert category not in RETRYABLE_FAILURE_CATEGORIES
+
 
 @pytest.mark.unit
 class TestArqQueueNameUnit:
@@ -165,6 +184,10 @@ class TestArqQueueNameUnit:
     def test_fast_lane_functions_route_to_fast_lane_queue(self, job_function):
         assert arq_queue_name(Mock(spec=JobRun, job_function=job_function)) == FAST_LANE_QUEUE_NAME
 
-    @pytest.mark.parametrize("job_function", ["map_variants_for_score_set", "cleanup_stalled_jobs"])
+    def test_arq_queue_name_mapping_job_routes_to_mapping_lane_queue(self):
+        job = Mock(spec=JobRun, job_function="map_variants_for_score_set")
+        assert arq_queue_name(job) == MAPPING_LANE_QUEUE_NAME
+
+    @pytest.mark.parametrize("job_function", ["populate_vep_for_score_set", "cleanup_stalled_jobs"])
     def test_other_functions_route_to_default_queue(self, job_function):
         assert arq_queue_name(Mock(spec=JobRun, job_function=job_function)) == default_queue_name

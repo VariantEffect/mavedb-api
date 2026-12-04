@@ -14,7 +14,6 @@ from sqlalchemy import delete, null, select
 
 from mavedb.data_providers.services import CSV_UPLOAD_S3_BUCKET_NAME, RESTDataProvider, s3_client
 from mavedb.lib.annotation_status_manager import AnnotationStatusManager
-from mavedb.lib.logging.context import format_raised_exception_info_as_dict
 from mavedb.lib.mave.constants import HGVS_NT_COLUMN, HGVS_PRO_COLUMN
 from mavedb.lib.pre_mapped_vrs import (
     MintFailure,
@@ -103,8 +102,8 @@ async def create_variants_for_score_set(ctx: dict, job_id: int, job_manager: Job
 
     # Main processing block. Handled in a try/except to ensure we can set score set state appropriately,
     # which is handled independently of the job state.
-    # TODO:647 In a future iteration, we should rely on the job manager itself for maintaining processing
-    #          state for better cohesion. This try/except is redundant in it's duties with the job manager.
+    # TODO(#647): In a future iteration, we should rely on the job manager itself for maintaining processing
+    #             state for better cohesion. This try/except is redundant in it's duties with the job manager.
     try:
         correlation_id = job.job_params["correlation_id"]  # type: ignore
         updater_id = job.job_params["updater_id"]  # type: ignore
@@ -160,7 +159,8 @@ async def create_variants_for_score_set(ctx: dict, job_id: int, job_manager: Job
         score_set.mapping_state = MappingState.pending_variant_processing
 
         job_manager.save_to_context(
-            {"processing_state": score_set.processing_state.name, "mapping_state": score_set.mapping_state.name}
+            {"processing_state": score_set.processing_state.name, "mapping_state": score_set.mapping_state.name},
+            overwrite=True,
         )
 
         # Flush initial score set state
@@ -279,10 +279,10 @@ async def create_variants_for_score_set(ctx: dict, job_id: int, job_manager: Job
             .all()
         )
 
-        annotation_manager = AnnotationStatusManager(job_manager.db, job_run_id=job.id, score_set_id=score_set.id)
+        annotation_manager = AnnotationStatusManager(job_manager.db, job_run_id=job.id)
         for variant_id, (mint_hgvs_nt, mint_hgvs_pro, outcome) in zip(new_variant_ids, mint_outcomes):
             disposition, reason = classify_mint_outcome(mint_hgvs_nt, mint_hgvs_pro, outcome)
-            annotation_manager.record_event(
+            annotation_manager.report(
                 AnnotationType.PRE_MAPPED_VRS,
                 variant_id=variant_id,
                 disposition=disposition,
@@ -320,14 +320,12 @@ async def create_variants_for_score_set(ctx: dict, job_id: int, job_manager: Job
                 f"Update failed, variants were not updated. {score_set.processing_errors.get('exception', '')}"
             )
 
+        job_manager.record_exception(e)
         job_manager.save_to_context(
-            {
-                "processing_state": score_set.processing_state.name,
-                "mapping_state": score_set.mapping_state.name,
-                **format_raised_exception_info_as_dict(e),
-                "created_variants": 0,
-            }
+            {"processing_state": score_set.processing_state.name, "mapping_state": score_set.mapping_state.name},
+            overwrite=True,
         )
+        job_manager.save_to_context({"created_variants": 0})
 
         # Persist score set state to survive any decorator rollback.
         job_manager.db.add(score_set)
@@ -352,14 +350,12 @@ async def create_variants_for_score_set(ctx: dict, job_id: int, job_manager: Job
                 f"Update failed, variants were not updated. {score_set.processing_errors.get('exception', '')}"
             )
 
+        job_manager.record_exception(e)
         job_manager.save_to_context(
-            {
-                "processing_state": score_set.processing_state.name,
-                "mapping_state": score_set.mapping_state.name,
-                **format_raised_exception_info_as_dict(e),
-                "created_variants": 0,
-            }
+            {"processing_state": score_set.processing_state.name, "mapping_state": score_set.mapping_state.name},
+            overwrite=True,
         )
+        job_manager.save_to_context({"created_variants": 0})
 
         # Persist score set state to survive any decorator rollback.
         job_manager.db.add(score_set)
@@ -376,12 +372,10 @@ async def create_variants_for_score_set(ctx: dict, job_id: int, job_manager: Job
     score_set.processing_errors = null()
 
     job_manager.save_to_context(
-        {
-            "processing_state": score_set.processing_state.name,
-            "mapping_state": score_set.mapping_state.name,
-            "created_variants": score_set.num_variants,
-        }
+        {"processing_state": score_set.processing_state.name, "mapping_state": score_set.mapping_state.name},
+        overwrite=True,
     )
+    job_manager.save_to_context({"created_variants": score_set.num_variants})
 
     job_manager.db.add(score_set)
     job_manager.db.flush()

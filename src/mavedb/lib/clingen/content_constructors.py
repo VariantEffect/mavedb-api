@@ -1,11 +1,11 @@
 from datetime import datetime
-from uuid import uuid4
 from urllib.parse import quote_plus
+from uuid import uuid4
 
 from mavedb import __version__
 from mavedb.constants import MAVEDB_BASE_GIT, MAVEDB_FRONTEND_URL
-from mavedb.lib.types.clingen import LdhContentLinkedData, LdhContentSubject, LdhEvent, LdhSubmission
 from mavedb.lib.clingen.constants import LDH_ENTITY_NAME, LDH_SUBMISSION_TYPE
+from mavedb.lib.types.clingen import LdhContentLinkedData, LdhContentSubject, LdhEvent, LdhSubmission
 from mavedb.models.allele import Allele
 from mavedb.models.mapping_record import MappingRecord
 from mavedb.models.variant import Variant
@@ -38,7 +38,7 @@ def construct_ldh_submission_entity(
     # The pre-mapped VRS is the variant's own minted one (#872); the mapping API version still comes
     # from the per-variant MappingRecord, and post-mapped data from the (cross-variant deduped) Allele.
     return {
-        # TODO#372: We try to make all possible fields that are non-nullable represented that way.
+        # TODO(#372): We try to make all possible fields that are non-nullable represented that way.
         "MaveDBMapping": [
             {
                 "entContent": {

@@ -69,7 +69,7 @@ const ISSUE_FIELDS = `
     }
   }
   closedByPullRequestsReferences(first: 20, includeClosedPrs: false) {
-    nodes { number headRefName repository { nameWithOwner } }
+    nodes { number state headRefName repository { nameWithOwner } }
   }
 `;
 
@@ -159,8 +159,12 @@ async function markInReview(github, core, project, owner, repo, pr) {
 
 // An issue split across several PRs, possibly in different repos, waits for the last of them. Release PRs link every
 // issue in the release, so they don't count. Only sidebar links are visible here, not "Closes" lines in other PRs.
+// includeClosedPrs: false drops only PRs closed without merging; a PR merged into a release branch stays linked because
+// GitHub never closes its issues, so the state check is what tells merged PRs apart.
 function stillOpenElsewhere(core, issue) {
-  const open = issue.closedByPullRequestsReferences.nodes.filter((p) => !isReleaseBranch(p.headRefName));
+  const open = issue.closedByPullRequestsReferences.nodes.filter(
+    (p) => p.state === 'OPEN' && !isReleaseBranch(p.headRefName),
+  );
   if (open.length) {
     const refs = open.map((p) => `${p.repository.nameWithOwner}#${p.number}`).join(', ');
     core.info(`${issue.repository.nameWithOwner}#${issue.number} is still linked from open ${refs}; leaving it.`);
@@ -169,7 +173,7 @@ function stillOpenElsewhere(core, issue) {
 }
 
 async function markPendingRelease(github, core, project, owner, repo, pr) {
-  // By the time "closed" fires, the merged PR no longer counts as open.
+  // The merged PR still links its issues, but stillOpenElsewhere skips it because it's no longer OPEN.
   for (const issue of await linkedIssues(github, owner, repo, pr)) {
     if (!stillOpenElsewhere(core, issue)) await moveIssue(github, core, project, issue, 'Pending release');
   }
@@ -178,23 +182,23 @@ async function markPendingRelease(github, core, project, owner, repo, pr) {
 // Long-lived release branches (mavedb-dev) keep their history, so only PRs merged since the branch last shipped count.
 async function lastReleasedAt(github, owner, repo, pr) {
   const { search } = await github.graphql(
-    `query($query: String!) {
-      search(type: ISSUE, query: $query, first: 1) { nodes { ... on PullRequest { mergedAt } } }
+    `query($searchQuery: String!) {
+      search(type: ISSUE, query: $searchQuery, first: 1) { nodes { ... on PullRequest { mergedAt } } }
     }`,
-    { query: `repo:${owner}/${repo} is:pr is:merged head:${pr.head.ref} base:${pr.base.ref} sort:created-desc` },
+    { searchQuery: `repo:${owner}/${repo} is:pr is:merged head:${pr.head.ref} base:${pr.base.ref} sort:created-desc` },
   );
   return search.nodes[0]?.mergedAt ?? null;
 }
 
 async function updateReleaseDescription(github, core, owner, repo, pr) {
   const since = await lastReleasedAt(github, owner, repo, pr);
-  const query = `repo:${owner}/${repo} is:pr is:merged base:${pr.head.ref}` + (since ? ` merged:>${since}` : '');
+  const searchQuery = `repo:${owner}/${repo} is:pr is:merged base:${pr.head.ref}` + (since ? ` merged:>${since}` : '');
   const refs = [];
   let cursor = null;
   do {
     const { search } = await github.graphql(
-      `query($query: String!, $cursor: String) {
-        search(type: ISSUE, query: $query, first: 50, after: $cursor) {
+      `query($searchQuery: String!, $cursor: String) {
+        search(type: ISSUE, query: $searchQuery, first: 50, after: $cursor) {
           pageInfo { hasNextPage endCursor }
           nodes {
             ... on PullRequest {
@@ -204,7 +208,7 @@ async function updateReleaseDescription(github, core, owner, repo, pr) {
           }
         }
       }`,
-      { query, cursor },
+      { searchQuery, cursor },
     );
     for (const merged of search.nodes) {
       refs.push(...linkRefs(merged.closingIssuesReferences), ...closingRefs(merged.body, owner, repo));

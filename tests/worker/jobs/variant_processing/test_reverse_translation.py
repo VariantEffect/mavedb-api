@@ -5,7 +5,6 @@ import pytest
 pytest.importorskip("arq")
 
 import contextlib
-from asyncio.unix_events import _UnixSelectorEventLoop
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
@@ -18,9 +17,11 @@ from variant_annotation.lib.translation.types import (
 )
 
 from mavedb.lib.types.workflow import JobExecutionOutcome
+from mavedb.lib.vrs_utils import canonical_variation_document
 from mavedb.models.allele import Allele
-from mavedb.models.enums.sequence_level import SequenceLevel
+from mavedb.models.annotation_status import AnnotationStatus
 from mavedb.models.enums.job_pipeline import JobStatus
+from mavedb.models.enums.sequence_level import SequenceLevel
 from mavedb.models.enums.target_category import TargetCategory
 from mavedb.models.job_run import JobRun
 from mavedb.models.mapping_record import MappingRecord
@@ -29,7 +30,6 @@ from mavedb.models.projection_group import ProjectionGroup
 from mavedb.models.target_accession import TargetAccession
 from mavedb.models.target_gene_mapping import TargetGeneMapping
 from mavedb.models.variant import Variant
-from mavedb.models.annotation_event import AnnotationEvent
 from mavedb.worker.jobs.variant_processing.mapping import map_variants_for_score_set
 from mavedb.worker.jobs.variant_processing.reverse_translation import (
     _build_translation_config,
@@ -38,7 +38,6 @@ from mavedb.worker.jobs.variant_processing.reverse_translation import (
 )
 from mavedb.worker.lib.managers.job_manager import JobManager
 from mavedb.worker.lib.projection import project_measured_variants
-from mavedb.lib.vrs_utils import canonical_variation_document
 from tests.helpers.constants import TEST_VALID_POST_MAPPED_VRS_ALLELE
 from tests.helpers.util.setup.worker import construct_mock_mapping_output
 
@@ -230,7 +229,11 @@ async def _map_variants(session, mock_worker_ctx, mapping_run, score_set, with_l
     async def dummy_mapping_job():
         return await construct_mock_mapping_output(session=session, score_set=score_set, with_layers=with_layers)
 
-    with patch.object(_UnixSelectorEventLoop, "run_in_executor", return_value=dummy_mapping_job()):
+    with patch(
+        "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+        new_callable=MagicMock,
+        return_value=dummy_mapping_job(),
+    ):
         result = await map_variants_for_score_set(
             mock_worker_ctx,
             mapping_run.id,
@@ -260,17 +263,17 @@ async def _reverse_translate(session, mock_worker_ctx, rt_run, coordinates=None)
 
 def _cross_level_events(session, score_set_id, disposition=None, reason=None):
     query = (
-        session.query(AnnotationEvent)
-        .join(Variant, AnnotationEvent.variant_id == Variant.id)
+        session.query(AnnotationStatus)
+        .join(Variant, AnnotationStatus.variant_id == Variant.id)
         .filter(
             Variant.score_set_id == score_set_id,
-            AnnotationEvent.annotation_type == "cross_level_translation",
+            AnnotationStatus.annotation_type == "cross_level_translation",
         )
     )
     if disposition is not None:
-        query = query.filter(AnnotationEvent.disposition == disposition)
+        query = query.filter(AnnotationStatus.disposition == disposition)
     if reason is not None:
-        query = query.filter(AnnotationEvent.reason == reason)
+        query = query.filter(AnnotationStatus.reason == reason)
     return query.all()
 
 
@@ -512,7 +515,7 @@ class TestReverseTranslateVariantsForScoreSetUnit:
         events = _cross_level_events(session, sample_score_set.id, reason="cis_phased_unsupported")
         assert len(events) == 1
         assert events[0].disposition == "not_applicable"
-        assert events[0].event_metadata["hgvs_input"] == cis_phased
+        assert events[0].status_metadata["hgvs_input"] == cis_phased
 
     async def test_falls_back_to_mapped_date_when_the_record_has_no_job_run_id(
         self,
@@ -893,7 +896,7 @@ class TestReverseTranslateVariantsForScoreSetUnit:
         assert len(events) == 1
         assert events[0].disposition == "present"
         # The event metadata carries the paired projection pair shape, not the removed flat lists.
-        assert events[0].event_metadata["candidates"] == [
+        assert events[0].status_metadata["candidates"] == [
             {"hgvs_c": c_candidate, "hgvs_g": g_candidate, "variant_type": None, "measured": False}
         ]
 
@@ -1173,7 +1176,7 @@ class TestReverseTranslateVariantsForScoreSetUnit:
             measured_group_id,
         ]
 
-        metadata = _cross_level_events(session, sample_score_set.id)[0].event_metadata
+        metadata = _cross_level_events(session, sample_score_set.id)[0].status_metadata
         assert metadata["fold_in_missed"] is False
         assert metadata["candidates"] == [
             {"hgvs_c": c_candidate, "hgvs_g": g_sibling, "variant_type": None, "measured": True}
@@ -1280,7 +1283,7 @@ class TestReverseTranslateVariantsForScoreSetUnit:
         ] == [True]
         (candidate_group_id,) = {link.projection_group for link in _non_authoritative_links(session)}
         assert candidate_group_id != measured_group_id
-        assert _cross_level_events(session, sample_score_set.id)[0].event_metadata["fold_in_missed"] is True
+        assert _cross_level_events(session, sample_score_set.id)[0].status_metadata["fold_in_missed"] is True
 
     async def test_projection_failed_candidate_is_a_one_member_group(
         self,
@@ -1502,11 +1505,9 @@ class TestReverseTranslateVariantsForScoreSetUnit:
         # The two candidate alleles are reused across runs, not duplicated.
         assert session.query(Allele).filter(Allele.vrs_digest.in_(["ga4gh:VA.genomic", "ga4gh:VA.coding"])).count() == 2
 
-        # The cross-level translation log is append-only: the rerun adds a second event, and
-        # "current" is the latest by id (there is no current flag to desync).
-        events = _cross_level_events(session, sample_score_set.id)
-        assert len(events) == 2
-        assert max(events, key=lambda e: e.id).disposition == "present"
+        # The rerun translated the variant the same way, so its status is unchanged.
+        statuses = _cross_level_events(session, sample_score_set.id)
+        assert [(st.disposition, st.current) for st in statuses] == [("present", True)]
 
     @pytest.mark.parametrize(
         "rerun_pairs, rerun_unavailable, expected_live, candidate_group_kept",
@@ -1529,7 +1530,7 @@ class TestReverseTranslateVariantsForScoreSetUnit:
                 {("ga4gh:VA.other_c", "candidate"), ("ga4gh:VA.other_g", "candidate")},
                 False,
             ),
-            # Identical candidates: the candidate group is still re-minted (TODO#765), the measured group is not.
+            # Identical candidates: the candidate group is still re-minted (TODO(#765)), the measured group is not.
             (
                 [(MEASURED_C, MEASURED_PARTNER_G), (OTHER_C, OTHER_G)],
                 False,
@@ -1887,9 +1888,9 @@ class TestReverseTranslateVariantsForScoreSetUnit:
         assert _non_authoritative_links(session) == []
         failed_events = _cross_level_events(session, sample_score_set.id, disposition="failed")
         assert len(failed_events) == 1
-        assert failed_events[0].event_metadata["error_message"] == "forward translation failed"
+        assert failed_events[0].status_metadata["error_message"] == "forward translation failed"
         # Library/input-level failures still carry the assay-level HGVS as metadata.
-        assert failed_events[0].event_metadata["hgvs_input"] == assay_hgvs
+        assert failed_events[0].status_metadata["hgvs_input"] == assay_hgvs
 
     async def test_partial_success_succeeds_with_mixed_annotations(
         self,
@@ -1992,7 +1993,7 @@ class TestReverseTranslateVariantsForScoreSetUnit:
         events = _cross_level_events(session, sample_score_set.id, reason="not_translatable")
         assert len(events) == 1
         assert events[0].disposition == "not_applicable"
-        assert events[0].event_metadata["hgvs_input"] == assay_hgvs
+        assert events[0].status_metadata["hgvs_input"] == assay_hgvs
 
     async def test_non_translatable_skip_coexists_with_success_and_failure(
         self,
@@ -2041,7 +2042,7 @@ class TestReverseTranslateVariantsForScoreSetUnit:
         failed = _cross_level_events(session, sample_score_set.id, disposition="failed")
         assert len(failed) == 1
         assert failed[0].reason == "translation_error"
-        assert failed[0].event_metadata["error_message"] == "forward translation failed"
+        assert failed[0].status_metadata["error_message"] == "forward translation failed"
 
         # The non-translatable one is not_applicable / not_translatable.
         skipped = _cross_level_events(session, sample_score_set.id, reason="not_translatable")
@@ -2089,7 +2090,7 @@ class TestReverseTranslateVariantsForScoreSetUnit:
         failed = _cross_level_events(session, sample_score_set.id, disposition="failed")
         assert len(failed) == 1
         assert failed[0].reason == "api_error"
-        assert failed[0].event_metadata["error_message"] == outage
+        assert failed[0].status_metadata["error_message"] == outage
         assert _cross_level_events(session, sample_score_set.id, reason="translation_error") == []
 
     async def test_partial_candidate_translation_failure_keeps_success_with_metadata(
@@ -2136,7 +2137,7 @@ class TestReverseTranslateVariantsForScoreSetUnit:
 
         events = _cross_level_events(session, sample_score_set.id, disposition="present")
         assert len(events) == 1
-        failed_candidates = events[0].event_metadata["failed_candidates"]
+        failed_candidates = events[0].status_metadata["failed_candidates"]
         assert failed_candidates == [{"hgvs": bad_genomic, "level": "genomic", "error": "untranslatable form"}]
 
     async def test_all_candidates_failing_translation_marks_variant_failed(
@@ -2179,8 +2180,8 @@ class TestReverseTranslateVariantsForScoreSetUnit:
 
         failed_events = _cross_level_events(session, sample_score_set.id, disposition="failed")
         assert len(failed_events) == 1
-        assert failed_events[0].event_metadata["error_message"] == "All candidate HGVS failed VRS translation."
-        metadata = failed_events[0].event_metadata
+        assert failed_events[0].status_metadata["error_message"] == "All candidate HGVS failed VRS translation."
+        metadata = failed_events[0].status_metadata
         assert metadata["hgvs_input"] == assay_hgvs
         assert metadata["failed_candidates"] == [
             {"hgvs": bad_candidate, "level": "cdna", "error": "untranslatable form"}

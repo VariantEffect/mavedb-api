@@ -6,7 +6,6 @@ pytest.importorskip("arq")
 
 import asyncio
 import contextlib
-from asyncio.unix_events import _UnixSelectorEventLoop
 from datetime import date
 from unittest.mock import MagicMock, patch
 
@@ -15,15 +14,15 @@ from sqlalchemy.exc import NoResultFound
 from mavedb.lib.mapping import EXCLUDED_PREMAPPED_ANNOTATION_KEYS
 from mavedb.lib.types.workflow import JobExecutionOutcome
 from mavedb.models.allele import Allele
-from mavedb.models.enums.sequence_level import SequenceLevel
+from mavedb.models.annotation_status import AnnotationStatus
 from mavedb.models.enums.annotation_type import AnnotationType
 from mavedb.models.enums.job_pipeline import JobStatus, PipelineStatus
 from mavedb.models.enums.mapping_state import MappingState
+from mavedb.models.enums.sequence_level import SequenceLevel
 from mavedb.models.mapping_record import MappingRecord
 from mavedb.models.mapping_record_allele import MappingRecordAllele
 from mavedb.models.target_gene_mapping import TargetGeneMapping
 from mavedb.models.variant import Variant
-from mavedb.models.annotation_event import AnnotationEvent
 from mavedb.worker.jobs.variant_processing.mapping import (
     MAP_BUDGET_BASE_SECONDS,
     MAP_BUDGET_MAX_SECONDS,
@@ -76,9 +75,13 @@ class TestMapVariantsForScoreSetUnit:
         """Test mapping variants when no mapping results are found."""
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         with (
-            patch.object(_UnixSelectorEventLoop, "run_in_executor", return_value=self.dummy_mapping_output({})),
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
+                return_value=self.dummy_mapping_output({}),
+            ),
         ):
             result = await map_variants_for_score_set(
                 mock_worker_ctx,
@@ -99,8 +102,8 @@ class TestMapVariantsForScoreSetUnit:
 
         # Verify no annotations were created
         annotation_statuses = (
-            session.query(AnnotationEvent)
-            .join(Variant, AnnotationEvent.variant_id == Variant.id)
+            session.query(AnnotationStatus)
+            .join(Variant, AnnotationStatus.variant_id == Variant.id)
             .filter(Variant.score_set_id == sample_score_set.id)
             .all()
         )
@@ -117,11 +120,11 @@ class TestMapVariantsForScoreSetUnit:
         """Test mapping variants when no scores are mapped."""
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=self.dummy_mapping_output(
                     {
                         "mapped_scores": [],
@@ -146,8 +149,8 @@ class TestMapVariantsForScoreSetUnit:
 
         # Verify no annotations were created
         annotation_statuses = (
-            session.query(AnnotationEvent)
-            .join(Variant, AnnotationEvent.variant_id == Variant.id)
+            session.query(AnnotationStatus)
+            .join(Variant, AnnotationStatus.variant_id == Variant.id)
             .filter(Variant.score_set_id == sample_score_set.id)
             .all()
         )
@@ -164,11 +167,11 @@ class TestMapVariantsForScoreSetUnit:
         """Test mapping variants when no reference data is available."""
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=self.dummy_mapping_output(
                     {
                         "mapped_scores": [MagicMock()],
@@ -193,8 +196,8 @@ class TestMapVariantsForScoreSetUnit:
 
         # Verify no annotations were created
         annotation_statuses = (
-            session.query(AnnotationEvent)
-            .join(Variant, AnnotationEvent.variant_id == Variant.id)
+            session.query(AnnotationStatus)
+            .join(Variant, AnnotationStatus.variant_id == Variant.id)
             .filter(Variant.score_set_id == sample_score_set.id)
             .all()
         )
@@ -211,11 +214,11 @@ class TestMapVariantsForScoreSetUnit:
         """Test mapping variants when the target gene does not exist."""
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=self.dummy_mapping_output(
                     {
                         "mapped_scores": [MagicMock()],
@@ -248,8 +251,8 @@ class TestMapVariantsForScoreSetUnit:
 
         # Verify no annotations were created
         annotation_statuses = (
-            session.query(AnnotationEvent)
-            .join(Variant, AnnotationEvent.variant_id == Variant.id)
+            session.query(AnnotationStatus)
+            .join(Variant, AnnotationStatus.variant_id == Variant.id)
             .filter(Variant.score_set_id == sample_score_set.id)
             .all()
         )
@@ -271,11 +274,11 @@ class TestMapVariantsForScoreSetUnit:
         mapping_output["mapped_scores"].append({"variant_id": "not_in_score_set", "some_other_data": "value"})
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=self.dummy_mapping_output(mapping_output),
             ),
             pytest.raises(NoResultFound),
@@ -295,8 +298,8 @@ class TestMapVariantsForScoreSetUnit:
 
         # Verify no annotations were created
         annotation_statuses = (
-            session.query(AnnotationEvent)
-            .join(Variant, AnnotationEvent.variant_id == Variant.id)
+            session.query(AnnotationStatus)
+            .join(Variant, AnnotationStatus.variant_id == Variant.id)
             .filter(Variant.score_set_id == sample_score_set.id)
             .all()
         )
@@ -313,7 +316,7 @@ class TestMapVariantsForScoreSetUnit:
         """Test successful mapping variants with missing gene info."""
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         async def dummy_mapping_job():
             return await construct_mock_mapping_output(
                 session=session,
@@ -335,9 +338,9 @@ class TestMapVariantsForScoreSetUnit:
         session.commit()
 
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
         ):
@@ -363,8 +366,8 @@ class TestMapVariantsForScoreSetUnit:
 
         # Verify that annotation statuses were created and correct
         annotation_statuses = (
-            session.query(AnnotationEvent)
-            .join(Variant, AnnotationEvent.variant_id == Variant.id)
+            session.query(AnnotationStatus)
+            .join(Variant, AnnotationStatus.variant_id == Variant.id)
             .filter(Variant.score_set_id == sample_score_set.id)
             .all()
         )
@@ -410,9 +413,9 @@ class TestMapVariantsForScoreSetUnit:
         session.commit()
 
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
         ):
@@ -466,9 +469,9 @@ class TestMapVariantsForScoreSetUnit:
         session.commit()
 
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
         ):
@@ -508,7 +511,7 @@ class TestMapVariantsForScoreSetUnit:
         """Test successful mapping variants with annotation layer permutations."""
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         async def dummy_mapping_job():
             return await construct_mock_mapping_output(
                 session=session,
@@ -530,9 +533,9 @@ class TestMapVariantsForScoreSetUnit:
         session.commit()
 
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
         ):
@@ -592,8 +595,8 @@ class TestMapVariantsForScoreSetUnit:
 
         # Verify that annotation statuses were created and correct
         annotation_statuses = (
-            session.query(AnnotationEvent)
-            .join(Variant, AnnotationEvent.variant_id == Variant.id)
+            session.query(AnnotationStatus)
+            .join(Variant, AnnotationStatus.variant_id == Variant.id)
             .filter(Variant.score_set_id == sample_score_set.id)
             .all()
         )
@@ -626,7 +629,11 @@ class TestMapVariantsForScoreSetUnit:
                 session=session, score_set=sample_score_set, with_layers={"g", "c"}
             )
 
-        with patch.object(_UnixSelectorEventLoop, "run_in_executor", return_value=dummy_mapping_job()):
+        with patch(
+            "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+            new_callable=MagicMock,
+            return_value=dummy_mapping_job(),
+        ):
             result = await map_variants_for_score_set(
                 mock_worker_ctx,
                 sample_independent_variant_mapping_run.id,
@@ -656,7 +663,7 @@ class TestMapVariantsForScoreSetUnit:
         """Test successful mapping variants with no successful mapping."""
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         async def dummy_mapping_job():
             return await construct_mock_mapping_output(
                 session=session,
@@ -678,9 +685,9 @@ class TestMapVariantsForScoreSetUnit:
         session.commit()
 
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
         ):
@@ -705,8 +712,8 @@ class TestMapVariantsForScoreSetUnit:
 
         # Verify that annotation statuses were created and correct
         annotation_statuses = (
-            session.query(AnnotationEvent)
-            .join(Variant, AnnotationEvent.variant_id == Variant.id)
+            session.query(AnnotationStatus)
+            .join(Variant, AnnotationStatus.variant_id == Variant.id)
             .filter(Variant.score_set_id == sample_score_set.id)
             .all()
         )
@@ -725,7 +732,7 @@ class TestMapVariantsForScoreSetUnit:
         """Test successful mapping variants with incomplete mapping."""
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         async def dummy_mapping_job():
             return await construct_mock_mapping_output(
                 session=session,
@@ -758,9 +765,9 @@ class TestMapVariantsForScoreSetUnit:
         session.commit()
 
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
         ):
@@ -789,17 +796,17 @@ class TestMapVariantsForScoreSetUnit:
 
         # Verify that annotation statuses were created and correct
         annotation_status_success = (
-            session.query(AnnotationEvent)
-            .join(Variant, AnnotationEvent.variant_id == Variant.id)
-            .filter(Variant.score_set_id == sample_score_set.id, AnnotationEvent.disposition == "present")
+            session.query(AnnotationStatus)
+            .join(Variant, AnnotationStatus.variant_id == Variant.id)
+            .filter(Variant.score_set_id == sample_score_set.id, AnnotationStatus.disposition == "present")
             .all()
         )
         assert len(annotation_status_success) == 1
         assert annotation_status_success[0].annotation_type == "vrs_mapping"
         annotation_status_failed = (
-            session.query(AnnotationEvent)
-            .join(Variant, AnnotationEvent.variant_id == Variant.id)
-            .filter(Variant.score_set_id == sample_score_set.id, AnnotationEvent.disposition == "failed")
+            session.query(AnnotationStatus)
+            .join(Variant, AnnotationStatus.variant_id == Variant.id)
+            .filter(Variant.score_set_id == sample_score_set.id, AnnotationStatus.disposition == "failed")
             .all()
         )
         assert len(annotation_status_failed) == 1
@@ -857,9 +864,9 @@ class TestMapVariantsForScoreSetUnit:
         session.commit()
 
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
         ):
@@ -886,8 +893,8 @@ class TestMapVariantsForScoreSetUnit:
         # Benign outcomes carry no allele → recorded as `absent` (not `failed`), with the finer
         # outcome preserved as the event `reason`.
         events = (
-            session.query(AnnotationEvent)
-            .join(Variant, AnnotationEvent.variant_id == Variant.id)
+            session.query(AnnotationStatus)
+            .join(Variant, AnnotationStatus.variant_id == Variant.id)
             .filter(Variant.score_set_id == sample_score_set.id)
             .all()
         )
@@ -907,7 +914,7 @@ class TestMapVariantsForScoreSetUnit:
         """Test successful mapping variants with complete mapping."""
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         async def dummy_mapping_job():
             return await construct_mock_mapping_output(
                 session=session,
@@ -940,9 +947,9 @@ class TestMapVariantsForScoreSetUnit:
         session.commit()
 
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
         ):
@@ -972,8 +979,8 @@ class TestMapVariantsForScoreSetUnit:
 
         # Verify that annotation statuses were created and correct
         annotation_statuses = (
-            session.query(AnnotationEvent)
-            .join(Variant, AnnotationEvent.variant_id == Variant.id)
+            session.query(AnnotationStatus)
+            .join(Variant, AnnotationStatus.variant_id == Variant.id)
             .filter(Variant.score_set_id == sample_score_set.id)
             .all()
         )
@@ -993,7 +1000,7 @@ class TestMapVariantsForScoreSetUnit:
         """Test mapping variants updates existing mapped variants."""
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         async def dummy_mapping_job():
             return await construct_mock_mapping_output(
                 session=session,
@@ -1035,16 +1042,16 @@ class TestMapVariantsForScoreSetUnit:
         )
         session.add(prior_link)
         session.commit()
-        prior_event = AnnotationEvent(
-            variant_id=variant.id, annotation_type="vrs_mapping", disposition="present", reason="mapped"
+        prior_event = AnnotationStatus(
+            variant_id=variant.id, annotation_type="vrs_mapping", kind="outcome", disposition="present", reason="mapped"
         )
         session.add(prior_event)
         session.commit()
 
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
         ):
@@ -1094,8 +1101,8 @@ class TestMapVariantsForScoreSetUnit:
         # Append-only: the prior event is retained and the re-map appends a new one, so the variant
         # now has two vrs_mapping events (there is no current flag to flip).
         events = (
-            session.query(AnnotationEvent)
-            .filter(AnnotationEvent.variant_id == variant.id, AnnotationEvent.annotation_type == "vrs_mapping")
+            session.query(AnnotationStatus)
+            .filter(AnnotationStatus.variant_id == variant.id, AnnotationStatus.annotation_type == "vrs_mapping")
             .all()
         )
         assert len(events) == 2
@@ -1145,9 +1152,9 @@ class TestMapVariantsForScoreSetIntegration:
 
         # Mock mapping output
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
         ):
@@ -1183,11 +1190,11 @@ class TestMapVariantsForScoreSetIntegration:
         # variants above also wrote a pre_mapped_vrs event per variant (#870), which this check
         # isn't about.
         annotation_statuses = (
-            session.query(AnnotationEvent)
-            .join(Variant, AnnotationEvent.variant_id == Variant.id)
+            session.query(AnnotationStatus)
+            .join(Variant, AnnotationStatus.variant_id == Variant.id)
             .filter(
                 Variant.score_set_id == sample_score_set.id,
-                AnnotationEvent.annotation_type == AnnotationType.VRS_MAPPING,
+                AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING,
             )
             .all()
         )
@@ -1241,9 +1248,9 @@ class TestMapVariantsForScoreSetIntegration:
 
         # Mock mapping output
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
         ):
@@ -1279,11 +1286,11 @@ class TestMapVariantsForScoreSetIntegration:
         # variants above also wrote a pre_mapped_vrs event per variant (#870), which this check
         # isn't about.
         annotation_statuses = (
-            session.query(AnnotationEvent)
-            .join(Variant, AnnotationEvent.variant_id == Variant.id)
+            session.query(AnnotationStatus)
+            .join(Variant, AnnotationStatus.variant_id == Variant.id)
             .filter(
                 Variant.score_set_id == sample_score_set.id,
-                AnnotationEvent.annotation_type == AnnotationType.VRS_MAPPING,
+                AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING,
             )
             .all()
         )
@@ -1337,9 +1344,13 @@ class TestMapVariantsForScoreSetIntegration:
             return {}
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         with (
-            patch.object(_UnixSelectorEventLoop, "run_in_executor", return_value=dummy_mapping_job()),
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
+                return_value=dummy_mapping_job(),
+            ),
             patch("mavedb.worker.lib.decorators.job_management.send_slack_job_failure") as mock_send_slack_job_failure,
         ):
             result = await map_variants_for_score_set(
@@ -1362,10 +1373,10 @@ class TestMapVariantsForScoreSetIntegration:
         mapping_records = session.query(MappingRecord).all()
         assert len(mapping_records) == 0
 
-        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs event
+        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs status
         # from creating the variants above is expected and out of scope here).
         annotation_statuses = (
-            session.query(AnnotationEvent).filter(AnnotationEvent.annotation_type == AnnotationType.VRS_MAPPING).all()
+            session.query(AnnotationStatus).filter(AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING).all()
         )
         assert len(annotation_statuses) == 0
 
@@ -1415,11 +1426,11 @@ class TestMapVariantsForScoreSetIntegration:
             )
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
             patch("mavedb.worker.lib.decorators.job_management.send_slack_job_failure") as mock_send_slack_job_failure,
@@ -1442,10 +1453,10 @@ class TestMapVariantsForScoreSetIntegration:
         mapping_records = session.query(MappingRecord).all()
         assert len(mapping_records) == 0
 
-        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs event
+        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs status
         # from creating the variants above is expected and out of scope here).
         annotation_statuses = (
-            session.query(AnnotationEvent).filter(AnnotationEvent.annotation_type == AnnotationType.VRS_MAPPING).all()
+            session.query(AnnotationStatus).filter(AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING).all()
         )
         assert len(annotation_statuses) == 0
 
@@ -1495,11 +1506,11 @@ class TestMapVariantsForScoreSetIntegration:
             )
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
             patch("mavedb.worker.lib.decorators.job_management.send_slack_job_failure") as mock_send_slack_job_failure,
@@ -1521,10 +1532,10 @@ class TestMapVariantsForScoreSetIntegration:
         mapping_records = session.query(MappingRecord).all()
         assert len(mapping_records) == 0
 
-        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs event
+        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs status
         # from creating the variants above is expected and out of scope here).
         annotation_statuses = (
-            session.query(AnnotationEvent).filter(AnnotationEvent.annotation_type == AnnotationType.VRS_MAPPING).all()
+            session.query(AnnotationStatus).filter(AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING).all()
         )
         assert len(annotation_statuses) == 0
 
@@ -1570,12 +1581,17 @@ class TestMapVariantsForScoreSetIntegration:
                 mapped_date=date(2023, 1, 1),
                 mapping_api_version="v1.0.0",
             )
-            prior_event = AnnotationEvent(
-                variant_id=variant.id, annotation_type="vrs_mapping", disposition="present", reason="mapped"
+            prior_event = AnnotationStatus(
+                variant_id=variant.id,
+                annotation_type="vrs_mapping",
+                kind="outcome",
+                disposition="present",
+                reason="mapped",
             )
             session.add(prior_event)
+            session.commit()
             session.add(mapping_record)
-        session.commit()
+            session.commit()
 
         async def dummy_mapping_job():
             return await construct_mock_mapping_output(
@@ -1591,11 +1607,11 @@ class TestMapVariantsForScoreSetIntegration:
             )
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
         ):
@@ -1632,17 +1648,17 @@ class TestMapVariantsForScoreSetIntegration:
             assert new_mapping_record.mapped_date != date(2023, 1, 1)
             assert new_mapping_record.mapping_api_version != "v1.0.0"
 
-        # Append-only: each variant keeps its prior vrs_mapping event and gains a new one from this
-        # run. Scoped to vrs_mapping: each variant also carries a pre_mapped_vrs event from creation
+        # Each variant keeps its prior vrs_mapping row, now retired, and gains a live one from this
+        # run. Scoped to vrs_mapping: each variant also carries a pre_mapped_vrs status from creation
         # (#870), which this check isn't about.
-        annotation_events = (
-            session.query(AnnotationEvent).filter(AnnotationEvent.annotation_type == AnnotationType.VRS_MAPPING).all()
+        statuses = (
+            session.query(AnnotationStatus).filter(AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING).all()
         )
-        assert len(annotation_events) == len(variants) * 2
+        assert len(statuses) == len(variants) * 2
         for variant in variants:
             variant_events = (
-                session.query(AnnotationEvent)
-                .filter(AnnotationEvent.variant_id == variant.id, AnnotationEvent.annotation_type == "vrs_mapping")
+                session.query(AnnotationStatus)
+                .filter(AnnotationStatus.variant_id == variant.id, AnnotationStatus.annotation_type == "vrs_mapping")
                 .all()
             )
             assert len(variant_events) == 2
@@ -1679,11 +1695,11 @@ class TestMapVariantsForScoreSetIntegration:
             )
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
             patch("mavedb.worker.lib.decorators.job_management.send_slack_job_failure") as mock_send_slack_job_failure,
@@ -1705,10 +1721,10 @@ class TestMapVariantsForScoreSetIntegration:
         mapping_records = session.query(MappingRecord).all()
         assert len(mapping_records) == 0
 
-        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs event
+        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs status
         # from creating the variants above is expected and out of scope here).
         annotation_statuses = (
-            session.query(AnnotationEvent).filter(AnnotationEvent.annotation_type == AnnotationType.VRS_MAPPING).all()
+            session.query(AnnotationStatus).filter(AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING).all()
         )
         assert len(annotation_statuses) == 0
 
@@ -1731,14 +1747,14 @@ class TestMapVariantsForScoreSetIntegration:
         """Test mapping variants when an exception occurs during mapping."""
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         async def dummy_mapping_job():
             raise ValueError("test exception during mapping")
 
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
             patch("mavedb.worker.lib.decorators.job_management.send_slack_job_error") as mock_send_slack_job_error,
@@ -1767,10 +1783,10 @@ class TestMapVariantsForScoreSetIntegration:
         mapping_records = session.query(MappingRecord).all()
         assert len(mapping_records) == 0
 
-        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs event
+        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs status
         # from creating the variants above is expected and out of scope here).
         annotation_statuses = (
-            session.query(AnnotationEvent).filter(AnnotationEvent.annotation_type == AnnotationType.VRS_MAPPING).all()
+            session.query(AnnotationStatus).filter(AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING).all()
         )
         assert len(annotation_statuses) == 0
 
@@ -1826,9 +1842,9 @@ class TestMapVariantsForScoreSetArqContext:
             )
 
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
         ):
@@ -1857,11 +1873,11 @@ class TestMapVariantsForScoreSetArqContext:
         # variants above also wrote a pre_mapped_vrs event per variant (#870), which this check
         # isn't about.
         annotation_statuses = (
-            session.query(AnnotationEvent)
-            .join(Variant, AnnotationEvent.variant_id == Variant.id)
+            session.query(AnnotationStatus)
+            .join(Variant, AnnotationStatus.variant_id == Variant.id)
             .filter(
                 Variant.score_set_id == sample_score_set.id,
-                AnnotationEvent.annotation_type == AnnotationType.VRS_MAPPING,
+                AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING,
             )
             .all()
         )
@@ -1918,9 +1934,9 @@ class TestMapVariantsForScoreSetArqContext:
 
         # Mock mapping output
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
         ):
@@ -1950,11 +1966,11 @@ class TestMapVariantsForScoreSetArqContext:
         # variants above also wrote a pre_mapped_vrs event per variant (#870), which this check
         # isn't about.
         annotation_statuses = (
-            session.query(AnnotationEvent)
-            .join(Variant, AnnotationEvent.variant_id == Variant.id)
+            session.query(AnnotationStatus)
+            .join(Variant, AnnotationStatus.variant_id == Variant.id)
             .filter(
                 Variant.score_set_id == sample_score_set.id,
-                AnnotationEvent.annotation_type == AnnotationType.VRS_MAPPING,
+                AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING,
             )
             .all()
         )
@@ -1993,14 +2009,14 @@ class TestMapVariantsForScoreSetArqContext:
         """Test mapping variants with ARQ context when an exception occurs during mapping."""
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         async def dummy_mapping_job():
             raise ValueError("test exception during mapping")
 
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
             patch("mavedb.worker.lib.decorators.job_management.send_slack_job_error") as mock_send_slack_job_error,
@@ -2022,10 +2038,10 @@ class TestMapVariantsForScoreSetArqContext:
         mapping_records = session.query(MappingRecord).all()
         assert len(mapping_records) == 0
 
-        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs event
+        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs status
         # from creating the variants above is expected and out of scope here).
         annotation_statuses = (
-            session.query(AnnotationEvent).filter(AnnotationEvent.annotation_type == AnnotationType.VRS_MAPPING).all()
+            session.query(AnnotationStatus).filter(AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING).all()
         )
         assert len(annotation_statuses) == 0
 
@@ -2050,14 +2066,14 @@ class TestMapVariantsForScoreSetArqContext:
         """Test mapping variants with ARQ context in pipeline when an exception occurs during mapping."""
 
         # Network requests occur within an event loop. Mock result of mapping call
-        # with return value from run_in_executor.
+        # with return value from run_in_executor_with_logging_context.
         async def dummy_mapping_job():
             raise ValueError("test exception during mapping")
 
         with (
-            patch.object(
-                _UnixSelectorEventLoop,
-                "run_in_executor",
+            patch(
+                "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+                new_callable=MagicMock,
                 return_value=dummy_mapping_job(),
             ),
             patch("mavedb.worker.lib.decorators.job_management.send_slack_job_error") as mock_send_slack_job_error,
@@ -2079,10 +2095,10 @@ class TestMapVariantsForScoreSetArqContext:
         mapping_records = session.query(MappingRecord).all()
         assert len(mapping_records) == 0
 
-        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs event
+        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs status
         # from creating the variants above is expected and out of scope here).
         annotation_statuses = (
-            session.query(AnnotationEvent).filter(AnnotationEvent.annotation_type == AnnotationType.VRS_MAPPING).all()
+            session.query(AnnotationStatus).filter(AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING).all()
         )
         assert len(annotation_statuses) == 0
 
@@ -2167,7 +2183,11 @@ async def test_map_variants_for_score_set_budget_timeout_fails_the_job(
     result = None
     with (
         patch(f"{MAP_MODULE}._map_budget_seconds", return_value=0.05),
-        patch.object(_UnixSelectorEventLoop, "run_in_executor", return_value=slow_map()),
+        patch(
+            "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+            new_callable=MagicMock,
+            return_value=slow_map(),
+        ),
     ):
         try:
             result = await map_variants_for_score_set(

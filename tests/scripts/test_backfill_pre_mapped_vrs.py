@@ -12,11 +12,12 @@ pytest.importorskip("hgvs")
 from sqlalchemy import select
 
 from mavedb.lib.pre_mapped_vrs import mint_sequence_target_variation, minted_columns
-from mavedb.models.annotation_event import AnnotationEvent
+from mavedb.models.annotation_status import AnnotationStatus
 from mavedb.models.enums.annotation_type import AnnotationType
 from mavedb.models.enums.disposition import Disposition
 from mavedb.models.enums.event_reason import EventReason
 from mavedb.models.enums.sequence_level import SequenceLevel
+from mavedb.models.enums.status_kind import StatusKind
 from mavedb.models.enums.submitted_level import SubmittedLevel
 from mavedb.models.variant import Variant
 from mavedb.scripts import backfill_pre_mapped_vrs as script
@@ -67,11 +68,12 @@ def _run(session, score_set_ids, **kwargs):
     return backfill(session, score_set_ids, hdp=None, data_proxy=None, seqrepo=None, **kwargs)
 
 
-def _events(session, variant_ids):
+def _statuses(session, variant_ids):
+    """Every pre_mapped_vrs status row for these variants, live or retired: rollback deletes both."""
     return session.scalars(
-        select(AnnotationEvent).where(
-            AnnotationEvent.annotation_type == AnnotationType.PRE_MAPPED_VRS.value,
-            AnnotationEvent.variant_id.in_(variant_ids),
+        select(AnnotationStatus).where(
+            AnnotationStatus.annotation_type == AnnotationType.PRE_MAPPED_VRS.value,
+            AnnotationStatus.variant_id.in_(variant_ids),
         )
     ).all()
 
@@ -195,7 +197,7 @@ class TestComparisonBuckets:
 
 @pytest.mark.integration
 class TestMigrate:
-    def test_fills_every_mintable_variant_and_records_one_event_each(self, session, make_score_set):
+    def test_fills_every_mintable_variant_and_records_one_status_each(self, session, make_score_set):
         score_set, variants = _score_set_with_variants(
             session, make_score_set, "urn:mavedb:00000001-a-1", ["c.1A>T", "c.2T>A", "_wt"]
         )
@@ -218,11 +220,11 @@ class TestMigrate:
         assert unmintable.pre_mapped_vrs_digest is None
         assert unmintable.submitted_level is None
 
-        events = _events(session, [v.id for v in variants])
-        assert len(events) == 3
-        assert all(event.event_metadata["source"] == BACKFILL_SOURCE for event in events)
-        assert all(event.job_run_id is None for event in events)
-        assert {e.variant_id for e in events} == {v.id for v in variants}
+        statuses = _statuses(session, [v.id for v in variants])
+        assert len(statuses) == 3
+        assert all(status.status_metadata["source"] == BACKFILL_SOURCE for status in statuses)
+        assert all(status.job_run_id is None for status in statuses)
+        assert {s.variant_id for s in statuses} == {v.id for v in variants}
 
     def test_sets_submitted_level_for_every_variant_with_an_hgvs(self, session, make_score_set):
         score_set, variants = _score_set_with_variants(
@@ -248,7 +250,7 @@ class TestMigrate:
         session.refresh(variants[0])
         assert variants[0].pre_mapped_vrs_digest is None
         assert variants[0].submitted_level is None
-        assert _events(session, [variants[0].id]) == []
+        assert _statuses(session, [variants[0].id]) == []
 
     def test_a_second_run_does_nothing_unless_forced(self, session, make_score_set):
         score_set, variants = _score_set_with_variants(
@@ -260,17 +262,20 @@ class TestMigrate:
 
         assert first["examined"] == 2
         assert second["examined"] == 0
-        assert len(_events(session, [v.id for v in variants])) == 2
+        assert len(_statuses(session, [v.id for v in variants])) == 2
 
         forced = _run(session, [score_set.id], commit_each=True, force=True)
 
+        # --force re-examines both, but annotation_status stores a report only where it changes the key's
+        # status (#973), and re-minting the same HGVS yields the same outcome. So the row count holds at
+        # one per variant: "re-examined" is `examined`, not a new row.
         assert forced["examined"] == 2
-        assert len(_events(session, [v.id for v in variants])) == 4
+        assert len(_statuses(session, [v.id for v in variants])) == 2
 
     @pytest.mark.parametrize("hgvs_nt", ["_wt", "o.1A>T"], ids=["legacy-placeholder", "unmapped-prefix"])
     def test_a_second_run_leaves_a_variant_with_no_readable_level_alone(self, session, make_score_set, hgvs_nt):
         """These keep a null submitted_level however often they are minted, so re-selecting them on that
-        alone would write another event every run."""
+        alone would re-examine them every run."""
         score_set, (variant,) = _score_set_with_variants(
             session, make_score_set, f"urn:mavedb:0000004{len(hgvs_nt)}-a-1", [hgvs_nt]
         )
@@ -282,7 +287,7 @@ class TestMigrate:
         assert variant.submitted_level is None
         assert first["examined"] == 1
         assert second["examined"] == 0
-        assert len(_events(session, [variant.id])) == 1
+        assert len(_statuses(session, [variant.id])) == 1
 
     def test_a_variant_whose_level_was_never_written_is_picked_up_again(self, session, make_score_set):
         """The other half of the predicate: an event from a run that predates the column, on a variant
@@ -324,7 +329,7 @@ class TestMigrate:
         assert variants[2].pre_mapped_vrs_digest is not None
         assert poisoned.pre_mapped_vrs_digest is None
 
-        by_variant = {event.variant_id: event for event in _events(session, [v.id for v in variants])}
+        by_variant = {event.variant_id: event for event in _statuses(session, [v.id for v in variants])}
         assert len(by_variant) == 3
         assert by_variant[poisoned.id].disposition == Disposition.FAILED
         assert by_variant[poisoned.id].reason == EventReason.MINT_ERROR.value
@@ -337,7 +342,7 @@ class TestMigrate:
         counts = _run(session, [score_set.id], commit_each=True, batch_size=2)
 
         assert counts["examined"] == 4
-        assert len(_events(session, [v.id for v in variants])) == 4
+        assert len(_statuses(session, [v.id for v in variants])) == 4
 
     def test_scope_limits_the_run_to_its_score_sets(self, session, make_score_set):
         in_scope, in_scope_variants = _score_set_with_variants(
@@ -349,8 +354,8 @@ class TestMigrate:
 
         _run(session, [in_scope.id], commit_each=True)
 
-        assert _events(session, [in_scope_variants[0].id])
-        assert _events(session, [out_of_scope_variants[0].id]) == []
+        assert _statuses(session, [in_scope_variants[0].id])
+        assert _statuses(session, [out_of_scope_variants[0].id]) == []
 
 
 @pytest.mark.integration
@@ -384,8 +389,8 @@ class TestVerify:
 
         assert report.in_scope == 2
         assert report.minted == 1
-        assert report.events["present / created"] == 1
-        assert report.events["not_applicable / no_hgvs"] == 1
+        assert report.statuses["present / created"] == 1
+        assert report.statuses["not_applicable / no_hgvs"] == 1
 
     def test_a_record_that_agrees_with_the_minted_digest_counts_as_matched(self, session, make_score_set):
         score_set, (variant,) = _score_set_with_variants(session, make_score_set, "urn:mavedb:00000011-a-1", ["c.1A>T"])
@@ -549,18 +554,18 @@ class TestRollback:
             assert variant.pre_mapped_vrs_digest is None
             assert variant.pre_mapped_vrs_version is None
             assert variant.submitted_level is None
-        assert _events(session, [v.id for v in variants]) == []
+        assert _statuses(session, [v.id for v in variants]) == []
 
     def test_leaves_values_the_upload_path_wrote_alone(self, session, make_score_set):
-        """An untagged event is the creation job's, and its columns are not this backfill's to clear."""
+        """An untagged status is the creation job's, and its columns are not this backfill's to clear."""
         score_set, (variant,) = _score_set_with_variants(session, make_score_set, "urn:mavedb:00000021-a-1", ["c.1A>T"])
         for column, value in _minted("c.1A>T").items():
             setattr(variant, column, value)
         session.add(
-            AnnotationEvent(
+            AnnotationStatus(
                 annotation_type=AnnotationType.PRE_MAPPED_VRS,
+                kind=StatusKind.OUTCOME.value,
                 variant_id=variant.id,
-                score_set_id=score_set.id,
                 disposition=Disposition.PRESENT,
                 reason=EventReason.CREATED.value,
             )
@@ -573,4 +578,4 @@ class TestRollback:
         assert (cleared, deleted) == (0, 0)
         session.refresh(variant)
         assert variant.pre_mapped_vrs_digest is not None
-        assert len(_events(session, [variant.id])) == 1
+        assert len(_statuses(session, [variant.id])) == 1

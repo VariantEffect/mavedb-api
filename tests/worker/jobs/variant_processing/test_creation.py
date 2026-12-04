@@ -11,7 +11,7 @@ from unittest.mock import ANY, call, patch
 from mavedb.lib import pre_mapped_vrs
 from mavedb.lib.mondo import get_generic_disease_term
 from mavedb.lib.seqrepo import SequenceNotFoundError
-from mavedb.models.annotation_event import AnnotationEvent
+from mavedb.models.annotation_status import AnnotationStatus
 from mavedb.models.calibration_control import CalibrationControl
 from mavedb.models.enums.annotation_type import AnnotationType
 from mavedb.models.enums.calibration_control_status import CalibrationControlStatus
@@ -20,6 +20,7 @@ from mavedb.models.enums.event_reason import EventReason
 from mavedb.models.enums.job_pipeline import JobStatus, PipelineStatus
 from mavedb.models.enums.mapping_state import MappingState
 from mavedb.models.enums.processing_state import ProcessingState
+from mavedb.models.enums.status_kind import StatusKind
 from mavedb.models.enums.submitted_level import SubmittedLevel
 from mavedb.models.job_run import JobRun
 from mavedb.models.mapping_record import MappingRecord
@@ -330,8 +331,9 @@ class TestCreateVariantsForScoreSetUnit:
             )
         )
         session.add(
-            AnnotationEvent(
+            AnnotationStatus(
                 annotation_type=AnnotationType.VRS_MAPPING,
+                kind="outcome",
                 variant_id=variant.id,
                 disposition=Disposition.PRESENT,
                 reason="mapped",
@@ -372,7 +374,7 @@ class TestCreateVariantsForScoreSetUnit:
         remaining_variants = session.query(Variant).filter(Variant.score_set_id == sample_score_set.id).all()
         assert len(remaining_variants) == 0
         assert session.query(MappingRecord).filter(MappingRecord.score_set_id == sample_score_set.id).count() == 0
-        assert session.query(AnnotationEvent).filter(AnnotationEvent.variant_id == variant_id).count() == 0
+        assert session.query(AnnotationStatus).filter(AnnotationStatus.variant_id == variant_id).count() == 0
         session.refresh(sample_score_set)
         assert sample_score_set.num_variants == 0  # Updated after creation
 
@@ -707,35 +709,41 @@ class TestCreateVariantsForScoreSetIntegration:
             assert variant.pre_mapped_vrs_digest is None
             assert variant.pre_mapped_vrs_version is None
 
-        events = (
-            session.query(AnnotationEvent)
+        statuses = (
+            session.query(AnnotationStatus)
             .filter(
-                AnnotationEvent.annotation_type == AnnotationType.PRE_MAPPED_VRS,
-                AnnotationEvent.variant_id.in_([v.id for v in created_variants]),
+                AnnotationStatus.annotation_type == AnnotationType.PRE_MAPPED_VRS,
+                AnnotationStatus.variant_id.in_([v.id for v in created_variants]),
+                AnnotationStatus.current,
             )
             .all()
         )
-        events_by_variant_id = {e.variant_id: e for e in events}
-        assert len(events_by_variant_id) == len(created_variants)
+        # One live status per variant: a first upload has nothing to supersede, and no variant fills both
+        # the outcome and the failure slot on its first check.
+        statuses_by_variant_id = {s.variant_id: s for s in statuses}
+        assert len(statuses_by_variant_id) == len(created_variants)
 
-        mintable_event = events_by_variant_id[mintable.id]
-        assert mintable_event.disposition == Disposition.PRESENT
-        assert mintable_event.reason == EventReason.CREATED.value
-        assert mintable_event.source_version is not None
+        mintable_status = statuses_by_variant_id[mintable.id]
+        assert mintable_status.disposition == Disposition.PRESENT
+        assert mintable_status.reason == EventReason.CREATED.value
+        assert mintable_status.kind == StatusKind.OUTCOME.value
+        assert mintable_status.source_version is not None
 
-        no_hgvs_event = events_by_variant_id[no_hgvs.id]
-        assert no_hgvs_event.disposition == Disposition.NOT_APPLICABLE
-        assert no_hgvs_event.reason == EventReason.NO_HGVS.value
+        no_hgvs_status = statuses_by_variant_id[no_hgvs.id]
+        assert no_hgvs_status.disposition == Disposition.NOT_APPLICABLE
+        assert no_hgvs_status.reason == EventReason.NO_HGVS.value
 
-        intronic_event = events_by_variant_id[intronic.id]
-        assert intronic_event.disposition == Disposition.NOT_APPLICABLE
-        assert intronic_event.reason == EventReason.NOT_ON_SEQUENCE.value
-        assert intronic_event.event_metadata is not None and "error_message" in intronic_event.event_metadata
+        intronic_status = statuses_by_variant_id[intronic.id]
+        assert intronic_status.disposition == Disposition.NOT_APPLICABLE
+        assert intronic_status.reason == EventReason.NOT_ON_SEQUENCE.value
+        assert intronic_status.status_metadata is not None and "error_message" in intronic_status.status_metadata
 
-        unresolved_event = events_by_variant_id[unresolved.id]
-        assert unresolved_event.disposition == Disposition.FAILED
-        assert unresolved_event.reason == EventReason.SEQUENCE_UNRESOLVED.value
-        assert unresolved_event.event_metadata is not None and "error_message" in unresolved_event.event_metadata
+        unresolved_status = statuses_by_variant_id[unresolved.id]
+        assert unresolved_status.disposition == Disposition.FAILED
+        assert unresolved_status.reason == EventReason.SEQUENCE_UNRESOLVED.value
+        assert unresolved_status.kind == StatusKind.FAILURE.value
+        assert unresolved_status.failing_since is not None
+        assert unresolved_status.status_metadata is not None and "error_message" in unresolved_status.status_metadata
 
     async def test_create_variants_for_score_set_pipeline_job(
         self,
@@ -1705,9 +1713,9 @@ class TestCreateVariantsForScoreSetCalibrationRelinking:
         recorded_context: dict = {}
         original_save_to_context = JobManager.save_to_context
 
-        def _capture_context(self, ctx):
+        def _capture_context(self, ctx, **kwargs):
             recorded_context.update(ctx)
-            return original_save_to_context(self, ctx)
+            return original_save_to_context(self, ctx, **kwargs)
 
         with patch.object(JobManager, "save_to_context", _capture_context):
             await _run_creation_job(
@@ -1786,9 +1794,9 @@ class TestCreateVariantsForScoreSetCalibrationRelinking:
         recorded_context: dict = {}
         original_save_to_context = JobManager.save_to_context
 
-        def _capture_context(self, ctx):
+        def _capture_context(self, ctx, **kwargs):
             recorded_context.update(ctx)
-            return original_save_to_context(self, ctx)
+            return original_save_to_context(self, ctx, **kwargs)
 
         with patch.object(JobManager, "save_to_context", _capture_context):
             await _run_creation_job(
@@ -1863,9 +1871,9 @@ class TestCreateVariantsForScoreSetCalibrationRelinking:
         recorded_context: dict = {}
         original_save_to_context = JobManager.save_to_context
 
-        def _capture_context(self, ctx):
+        def _capture_context(self, ctx, **kwargs):
             recorded_context.update(ctx)
-            return original_save_to_context(self, ctx)
+            return original_save_to_context(self, ctx, **kwargs)
 
         with patch.object(JobManager, "save_to_context", _capture_context):
             await _run_creation_job(
@@ -1916,9 +1924,9 @@ class TestCreateVariantsForScoreSetCalibrationRelinking:
         recorded_context: dict = {}
         original_save_to_context = JobManager.save_to_context
 
-        def _capture_context(self, ctx):
+        def _capture_context(self, ctx, **kwargs):
             recorded_context.update(ctx)
-            return original_save_to_context(self, ctx)
+            return original_save_to_context(self, ctx, **kwargs)
 
         with patch.object(JobManager, "save_to_context", _capture_context):
             await _run_creation_job(
