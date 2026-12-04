@@ -4226,6 +4226,7 @@ def test_download_variants_data_file(
             "mavedb.post_mapped_hgvs_c",
             "mavedb.post_mapped_hgvs_at_assay_level",
             "mavedb.post_mapped_vrs_id",
+            "mavedb.pre_mapped_vrs_id",
             "scores.score",
         ]
     )
@@ -4653,6 +4654,7 @@ def test_download_scores_counts_and_post_mapped_variants_file(
             "mavedb.post_mapped_hgvs_p",
             "mavedb.post_mapped_hgvs_at_assay_level",
             "mavedb.post_mapped_vrs_id",
+            "mavedb.pre_mapped_vrs_id",
             "scores.score",
             "scores.s_0",
             "scores.s_1",
@@ -5382,6 +5384,38 @@ def test_get_score_set_variant_details_returns_ndjson(client, session, data_prov
         assert record["preMapped"] == TEST_VALID_PRE_MAPPED_VRS_ALLELE_VRS2_X
         assert record["postMapped"] == TEST_VALID_POST_MAPPED_VRS_ALLELE_VRS2_X
         assert record.get("molecularRepresentation") is not None
+
+
+def test_get_score_set_variant_details_serves_the_same_pre_mapped_as_the_single_variant_route(
+    client, session, data_provider, data_files, setup_router_db
+):
+    """Bulk and single-variant detail read the same minted ``Variant.pre_mapped_vrs`` (#872), so a
+    consumer can mix the two routes without the VRS shifting under it."""
+    experiment = create_experiment(client)
+    score_set = create_seq_score_set_with_mapped_variants(
+        client, session, data_provider, experiment["urn"], data_files / "scores.csv"
+    )
+    variants = seed_annotation_substrate(session, score_set, pre_mapped=TEST_VALID_PRE_MAPPED_VRS_ALLELE_VRS2_X)
+
+    # Mint a distinct VRS per variant, so a stream that served some other variant's (or the mapping
+    # record's shared) pre_mapped would not pass.
+    minted = {}
+    for index, variant in enumerate(variants):
+        variant.pre_mapped_vrs = {**TEST_VALID_PRE_MAPPED_VRS_ALLELE_VRS2_X, "id": f"ga4gh:VA.minted-{index}"}
+        variant.pre_mapped_vrs_digest = variant.pre_mapped_vrs["id"]
+        minted[variant.urn] = variant.pre_mapped_vrs
+    session.commit()
+
+    streamed = {
+        record["urn"]: record["preMapped"]
+        for record in parse_ndjson_response(client.get(f"/api/v1/score-sets/{score_set['urn']}/variant-details"))
+    }
+    assert streamed == minted
+
+    for urn, pre_mapped in minted.items():
+        response = client.get(f"/api/v1/variants/{urn.replace(chr(35), '%23')}")
+        assert response.status_code == 200
+        assert response.json()["preMapped"] == pre_mapped
 
 
 def test_get_score_set_variant_details_omits_unmapped_variants(

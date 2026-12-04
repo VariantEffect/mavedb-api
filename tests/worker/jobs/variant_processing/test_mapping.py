@@ -15,6 +15,7 @@ from mavedb.lib.mapping import EXCLUDED_PREMAPPED_ANNOTATION_KEYS
 from mavedb.lib.types.workflow import JobExecutionOutcome
 from mavedb.models.allele import Allele
 from mavedb.models.annotation_status import AnnotationStatus
+from mavedb.models.enums.annotation_type import AnnotationType
 from mavedb.models.enums.job_pipeline import JobStatus, PipelineStatus
 from mavedb.models.enums.mapping_state import MappingState
 from mavedb.models.enums.sequence_level import SequenceLevel
@@ -1185,11 +1186,16 @@ class TestMapVariantsForScoreSetIntegration:
         )
         assert len(variants) == 4
 
-        # Verify that each variant has an annotation status
+        # Verify that each variant has an annotation status. Scoped to vrs_mapping: creating the
+        # variants above also wrote a pre_mapped_vrs event per variant (#870), which this check
+        # isn't about.
         annotation_statuses = (
             session.query(AnnotationStatus)
             .join(Variant, AnnotationStatus.variant_id == Variant.id)
-            .filter(Variant.score_set_id == sample_score_set.id)
+            .filter(
+                Variant.score_set_id == sample_score_set.id,
+                AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING,
+            )
             .all()
         )
         assert len(annotation_statuses) == 4
@@ -1276,11 +1282,16 @@ class TestMapVariantsForScoreSetIntegration:
         )
         assert len(variants) == 4
 
-        # Verify that each variant has an annotation status
+        # Verify that each variant has an annotation status. Scoped to vrs_mapping: creating the
+        # variants above also wrote a pre_mapped_vrs event per variant (#870), which this check
+        # isn't about.
         annotation_statuses = (
             session.query(AnnotationStatus)
             .join(Variant, AnnotationStatus.variant_id == Variant.id)
-            .filter(Variant.score_set_id == sample_score_set.id)
+            .filter(
+                Variant.score_set_id == sample_score_set.id,
+                AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING,
+            )
             .all()
         )
         assert len(annotation_statuses) == 4
@@ -1362,8 +1373,11 @@ class TestMapVariantsForScoreSetIntegration:
         mapping_records = session.query(MappingRecord).all()
         assert len(mapping_records) == 0
 
-        # Verify that no annotation statuses were created
-        annotation_statuses = session.query(AnnotationStatus).all()
+        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs status
+        # from creating the variants above is expected and out of scope here).
+        annotation_statuses = (
+            session.query(AnnotationStatus).filter(AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING).all()
+        )
         assert len(annotation_statuses) == 0
 
         # Verify that the job status was updated.
@@ -1439,8 +1453,11 @@ class TestMapVariantsForScoreSetIntegration:
         mapping_records = session.query(MappingRecord).all()
         assert len(mapping_records) == 0
 
-        # Verify that no annotation statuses were created
-        annotation_statuses = session.query(AnnotationStatus).all()
+        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs status
+        # from creating the variants above is expected and out of scope here).
+        annotation_statuses = (
+            session.query(AnnotationStatus).filter(AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING).all()
+        )
         assert len(annotation_statuses) == 0
 
         # Verify that the job status was updated.
@@ -1515,8 +1532,11 @@ class TestMapVariantsForScoreSetIntegration:
         mapping_records = session.query(MappingRecord).all()
         assert len(mapping_records) == 0
 
-        # Verify that no annotation statuses were created
-        annotation_statuses = session.query(AnnotationStatus).all()
+        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs status
+        # from creating the variants above is expected and out of scope here).
+        annotation_statuses = (
+            session.query(AnnotationStatus).filter(AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING).all()
+        )
         assert len(annotation_statuses) == 0
 
         # Verify that the job status was updated.
@@ -1628,8 +1648,12 @@ class TestMapVariantsForScoreSetIntegration:
             assert new_mapping_record.mapped_date != date(2023, 1, 1)
             assert new_mapping_record.mapping_api_version != "v1.0.0"
 
-        # Append-only: each variant keeps its prior event and gains a new one from this run.
-        statuses = session.query(AnnotationStatus).all()
+        # Each variant keeps its prior vrs_mapping row, now retired, and gains a live one from this
+        # run. Scoped to vrs_mapping: each variant also carries a pre_mapped_vrs status from creation
+        # (#870), which this check isn't about.
+        statuses = (
+            session.query(AnnotationStatus).filter(AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING).all()
+        )
         assert len(statuses) == len(variants) * 2
         for variant in variants:
             variant_events = (
@@ -1697,8 +1721,11 @@ class TestMapVariantsForScoreSetIntegration:
         mapping_records = session.query(MappingRecord).all()
         assert len(mapping_records) == 0
 
-        # Verify that no annotation statuses were created
-        annotation_statuses = session.query(AnnotationStatus).all()
+        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs status
+        # from creating the variants above is expected and out of scope here).
+        annotation_statuses = (
+            session.query(AnnotationStatus).filter(AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING).all()
+        )
         assert len(annotation_statuses) == 0
 
         # Verify that the job status was updated.
@@ -1756,8 +1783,11 @@ class TestMapVariantsForScoreSetIntegration:
         mapping_records = session.query(MappingRecord).all()
         assert len(mapping_records) == 0
 
-        # Verify that no annotation statuses were created
-        annotation_statuses = session.query(AnnotationStatus).all()
+        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs status
+        # from creating the variants above is expected and out of scope here).
+        annotation_statuses = (
+            session.query(AnnotationStatus).filter(AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING).all()
+        )
         assert len(annotation_statuses) == 0
 
         # Verify that the job status was updated.
@@ -1839,11 +1869,16 @@ class TestMapVariantsForScoreSetArqContext:
         )
         assert len(variants) == 4
 
-        # Verify that each variant has an annotation status
+        # Verify that each variant has an annotation status. Scoped to vrs_mapping: creating the
+        # variants above also wrote a pre_mapped_vrs event per variant (#870), which this check
+        # isn't about.
         annotation_statuses = (
             session.query(AnnotationStatus)
             .join(Variant, AnnotationStatus.variant_id == Variant.id)
-            .filter(Variant.score_set_id == sample_score_set.id)
+            .filter(
+                Variant.score_set_id == sample_score_set.id,
+                AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING,
+            )
             .all()
         )
         assert len(annotation_statuses) == 4
@@ -1927,11 +1962,16 @@ class TestMapVariantsForScoreSetArqContext:
         )
         assert len(variants) == 4
 
-        # Verify that each variant has an annotation status
+        # Verify that each variant has an annotation status. Scoped to vrs_mapping: creating the
+        # variants above also wrote a pre_mapped_vrs event per variant (#870), which this check
+        # isn't about.
         annotation_statuses = (
             session.query(AnnotationStatus)
             .join(Variant, AnnotationStatus.variant_id == Variant.id)
-            .filter(Variant.score_set_id == sample_score_set.id)
+            .filter(
+                Variant.score_set_id == sample_score_set.id,
+                AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING,
+            )
             .all()
         )
         assert len(annotation_statuses) == 4
@@ -1998,8 +2038,11 @@ class TestMapVariantsForScoreSetArqContext:
         mapping_records = session.query(MappingRecord).all()
         assert len(mapping_records) == 0
 
-        # Verify that no annotation statuses were created
-        annotation_statuses = session.query(AnnotationStatus).all()
+        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs status
+        # from creating the variants above is expected and out of scope here).
+        annotation_statuses = (
+            session.query(AnnotationStatus).filter(AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING).all()
+        )
         assert len(annotation_statuses) == 0
 
         # Verify that the job status was updated.
@@ -2052,8 +2095,11 @@ class TestMapVariantsForScoreSetArqContext:
         mapping_records = session.query(MappingRecord).all()
         assert len(mapping_records) == 0
 
-        # Verify that no annotation statuses were created
-        annotation_statuses = session.query(AnnotationStatus).all()
+        # Verify that no mapping annotation statuses were created (the pre_mapped_vrs status
+        # from creating the variants above is expected and out of scope here).
+        annotation_statuses = (
+            session.query(AnnotationStatus).filter(AnnotationStatus.annotation_type == AnnotationType.VRS_MAPPING).all()
+        )
         assert len(annotation_statuses) == 0
 
         # Verify that the job status was updated.

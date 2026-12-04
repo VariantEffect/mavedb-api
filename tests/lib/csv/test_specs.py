@@ -35,6 +35,7 @@ class _Variant:
     hgvs_nt = "c.1A>G"
     hgvs_splice = None
     hgvs_pro = "p.Met1Val"
+    pre_mapped_vrs_digest = "ga4gh:VA.minted"
     data = {"score_data": {"score": 1.0}, "count_data": {"count1": 2}}
     score_set = _ScoreSet()
 
@@ -98,6 +99,18 @@ class TestRowSourceDispatch:
         sources = {namespace_spec(namespace).source for namespace in EVERY_NAMESPACE}
 
         assert sources == set(RowSource)
+
+    def test_a_column_source_overrides_the_namespace_source(self):
+        """mavedb reads off the mapping, except pre_mapped_vrs_id, which is minted onto the variant."""
+        spec = namespace_spec(CsvNamespace.REFERENCE_HGVS)
+
+        assert spec.source_for("post_mapped_vrs_id") is RowSource.MAPPING
+        assert spec.source_for("pre_mapped_vrs_id") is RowSource.VARIANT
+
+    def test_a_namespace_with_no_overrides_uses_its_own_source_for_every_column(self):
+        spec = namespace_spec(CsvNamespace.GNOMAD)
+
+        assert all(spec.source_for(column) is spec.source for column in spec.resolvers)
 
     def test_every_row_source_is_supplied_by_the_scope_or_a_loader(self):
         assert SCOPE_SOURCES.isdisjoint(SOURCE_LOADERS)

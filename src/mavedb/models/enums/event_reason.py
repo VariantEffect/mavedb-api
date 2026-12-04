@@ -48,6 +48,7 @@ class EventReason(str, Enum):
     CIS_PHASED_UNSUPPORTED = (
         "cis_phased_unsupported"  # cis-phased multivariant assay HGVS; forward parser cannot read the allele list (RT)
     )
+    NOT_ON_SEQUENCE = "not_on_sequence"  # variant isn't on the target's sequence: intronic, past either end (minting)
 
     # failed — errored
     API_ERROR = "api_error"  # network/timeout/upstream error (ClinVar, VEP, LDH, CAR no-response, RT UTA outage)
@@ -56,3 +57,5 @@ class EventReason(str, Enum):
     TRANSLATION_FAILED = "translation_failed"  # all candidate HGVS failed translation (RT)
     TRANSLATION_ERROR = "translation_error"  # the translation engine errored (RT)
     TRANSCRIPT_UNRESOLVED = "transcript_unresolved"  # protein-coding target with no resolvable transcript (RT)
+    SEQUENCE_UNRESOLVED = "sequence_unresolved"  # SeqRepo holds none or several sequences for the accession (minting)
+    MINT_ERROR = "mint_error"  # any other failure building or normalizing the minted VRS object (minting)

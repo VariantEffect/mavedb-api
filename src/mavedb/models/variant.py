@@ -1,12 +1,13 @@
 from datetime import date
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
-from sqlalchemy import Column, ColumnElement, Date, ForeignKey, Index, Integer, String, cast, func
+from sqlalchemy import Column, ColumnElement, Date, Enum, ForeignKey, Index, Integer, String, cast, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, relationship
 
 from mavedb.db.base import Base
+from mavedb.models.enums.submitted_level import SubmittedLevel
 
 if TYPE_CHECKING:
     from .mapped_variant import MappedVariant
@@ -30,6 +31,23 @@ class Variant(Base):
     hgvs_pro = Column(String, nullable=True)
     hgvs_splice = Column(String, nullable=True)
 
+    pre_mapped_vrs: Optional[Any] = Column(JSONB(none_as_null=True), nullable=True)
+    pre_mapped_vrs_digest = Column(String, nullable=True)
+    pre_mapped_vrs_version = Column(String, nullable=True)
+    # The coordinate type of the HGVS this was minted from, a submitted fact independent of the
+    # mapper's own alignment layer (MappingRecord.assay_level).
+    submitted_level = Column(
+        Enum(
+            SubmittedLevel,
+            name="submitted_level",
+            create_constraint=True,
+            length=16,
+            native_enum=False,
+            validate_strings=True,
+        ),
+        nullable=True,
+    )
+
     creation_date = Column(Date, nullable=False, default=date.today)
     modification_date = Column(Date, nullable=False, default=date.today, onupdate=date.today)
 
@@ -48,6 +66,8 @@ class Variant(Base):
         # Target of mapping_records' composite (variant_id, score_set_id) foreign key. The records
         # carry their score set so an RLS policy can check it without joining through variants (#833).
         Index("uq_variants_id_scoreset", id, score_set_id, unique=True),
+        # The VRS identifier lookup queries this directly (#872).
+        Index("ix_variants_pre_mapped_vrs_digest", pre_mapped_vrs_digest),
     )
 
     @hybrid_property

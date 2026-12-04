@@ -11,6 +11,7 @@ from mavedb.models.clinical_control import ClinvarControl
 from mavedb.models.clinvar_allele_link import ClinvarAlleleLink
 from mavedb.models.collection import Collection
 from mavedb.models.collection_score_set_association import CollectionScoreSetAssociation
+from mavedb.models.enums.submitted_level import SubmittedLevel
 from mavedb.models.experiment import Experiment
 from mavedb.models.experiment_set import ExperimentSet
 from mavedb.models.license import License
@@ -355,6 +356,11 @@ def make_dump_score_set(session, sample_user, dump_experiment, dump_licenses, du
                 urn=f"{urn}#{index}",
                 score_set_id=score_set.id,
                 hgvs_nt=f"c.{index}A>G",
+                # The minted pre-mapped VRS the dump and the detail surfaces now serve (#872). Distinct
+                # per variant so an artifact reading the wrong row is visible.
+                submitted_level=SubmittedLevel.coding,
+                pre_mapped_vrs={"type": "Allele", "id": f"ga4gh:VA.minted-{counter['n']}-{index}"},
+                pre_mapped_vrs_digest=f"ga4gh:VA.minted-{counter['n']}-{index}",
                 data={
                     "score_data": dict(score_data),
                     "count_data": {column: index for column in count_columns},
