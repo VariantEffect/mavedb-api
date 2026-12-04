@@ -10,7 +10,7 @@ cdot = pytest.importorskip("cdot")
 fastapi = pytest.importorskip("fastapi")
 hgvs = pytest.importorskip("hgvs")
 
-from hgvs.dataproviders.uta import UTABase
+from hgvs.dataproviders import uta
 
 from tests.helpers.constants import TEST_NT_CDOT_TRANSCRIPT, VALID_GENE, VALID_NT_ACCESSION
 
@@ -102,9 +102,10 @@ def test_hgvs_accessions_invalid(client, setup_router_db):
     assert response.status_code == 404
 
 
-def test_hgvs_genes(client, setup_router_db):
-    with patch.object(UTABase, "_fetchall") as mock_fetchall:
-        mock_fetchall.return_value = (("BRCA1",), ("TP53",), (VALID_GENE,))
+def test_list_genes_returns_the_gene_names_uta_lists(client, setup_router_db):
+    # connect() opens a real connection to the public UTA database, so stand in for it and not only its query.
+    with patch.object(uta, "connect") as mock_connect:
+        mock_connect.return_value._fetchall.return_value = (("BRCA1",), ("TP53",), (VALID_GENE,))
 
         response = client.get("/api/v1/hgvs/genes")
         assert response.status_code == 200
