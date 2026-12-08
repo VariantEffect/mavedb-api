@@ -1,3 +1,5 @@
+import re
+from functools import lru_cache
 from typing import Optional
 
 import numpy as np
@@ -42,6 +44,81 @@ def infer_column_type(col: pd.Series) -> str:
             return "mixed"
 
 
+# A space separated run of non-space characters containing a colon: what a target qualifier looks
+# like when its label is not one we know about. Used so that an unrecognized qualifier still ends the
+# preceding variant, and gets reported as an unknown target rather than swallowed into its neighbor.
+UNKNOWN_QUALIFIER_PATTERN = re.compile(r"(?:^|(?<= ))[^\s:]+:")
+
+
+# Cached because the splitter runs once per variant, and a score set's targets do not change between
+# the rows of one column.
+@lru_cache(maxsize=128)
+def known_qualifier_pattern(targets: tuple[str, ...]) -> Optional[re.Pattern]:
+    """
+    Build a pattern matching any of the given target labels where it qualifies a variant.
+
+    Parameters
+    ----------
+    targets : tuple[str, ...]
+        The target labels or accessions a variant may be qualified with
+
+    Returns
+    -------
+    Optional[re.Pattern]
+        The pattern, or None if there are no labels to match
+    """
+    # Longest label first, so that a label which begins with another label wins the match.
+    labels = sorted((target for target in targets if target), key=len, reverse=True)
+    if not labels:
+        return None
+
+    return re.compile(r"(?:^|(?<= ))(?:" + "|".join(re.escape(label) for label in labels) + r"):")
+
+
+def split_qualified_variants(variant_string: str, targets: list[str]) -> list[str]:
+    """
+    Split one row of a variant column into a list of one fully qualified variant per target.
+
+    Variants for more than one target may share a row, separated by a space. A target sequence label
+    may itself contain a space, so splitting on the space alone is ambiguous. Anchor the split on the
+    known target labels instead, preferring the longest label wherever one label is a prefix of
+    another. Text that no known label claims is split as before, so that a variant with a missing or
+    unrecognized qualifier reaches the checks that report it as such.
+
+    Parameters
+    ----------
+    variant_string : str
+        The contents of a single cell of a variant column
+    targets : list[str]
+        The target labels (for sequence based score sets) or accessions (for accession based score
+        sets) that a variant in this column may be qualified with
+
+    Returns
+    -------
+    list[str]
+        The qualified variants found in the cell, in the order they appear
+    """
+    boundaries = {0}
+    claimed: list[tuple[int, int]] = []
+
+    known_qualifiers = known_qualifier_pattern(tuple(targets))
+    if known_qualifiers is not None:
+        for match in known_qualifiers.finditer(variant_string):
+            boundaries.add(match.start())
+            claimed.append((match.start(), match.end()))
+
+    for match in UNKNOWN_QUALIFIER_PATTERN.finditer(variant_string):
+        # A space within a known label is part of that label, not a separator, so an unknown
+        # qualifier that falls inside one is a fragment of the label rather than a new variant.
+        if any(start <= match.start() < end for start, end in claimed):
+            continue
+        boundaries.add(match.start())
+
+    ordered = sorted(boundaries) + [len(variant_string)]
+    variants = [variant_string[start:end].strip() for start, end in zip(ordered, ordered[1:])]
+    return [variant for variant in variants if variant]
+
+
 def validate_variant_formatting(column: pd.Series, prefixes: list[str], targets: list[str], fully_qualified: bool):
     """
     Validate the formatting of HGVS variants present in the passed column against
@@ -69,13 +146,19 @@ def validate_variant_formatting(column: pd.Series, prefixes: list[str], targets:
     ValidationError
         If the column contains target accessions not present in the list of possible targets
     """
-    variants = [variant for s in column.dropna() for variant in s.split(" ")]
-
     # if there is more than one target, we expect variants to be fully qualified
     if fully_qualified:
+        # Only a fully qualified column carries target labels, and only a label can contain a space.
+        # Variants are paired with the row they came from, because a row may hold more than one.
+        variants = [
+            (idx, variant)
+            for idx, s in column.dropna().items()
+            for variant in split_qualified_variants(str(s), targets)
+        ]
+
         invalid_fully_qualified = [
-            f"{len(str(v).split(':'))} invalid fully qualified found from row {idx}"
-            for idx, v in enumerate(variants)
+            f"row {idx}: '{v}' is not qualified with one of the targets {sorted(targets)}"
+            for idx, v in variants
             if len(str(v).split(":")) != 2
         ]
         if invalid_fully_qualified:
@@ -84,11 +167,12 @@ def validate_variant_formatting(column: pd.Series, prefixes: list[str], targets:
                 triggers=invalid_fully_qualified,
             )
 
-        inconsistent_prefixes = [
-            f"row {idx}: '{v}' uses inconsistent prefix '{str(v).split(':')[1][:2]}'"
-            for idx, v in enumerate(variants)
-            if len(set(str(v).split(":")[1][:2] for v in variants)) > 1
-        ]
+        observed_prefixes = set(str(v).split(":")[1][:2] for _, v in variants)
+        inconsistent_prefixes = (
+            [f"row {idx}: '{v}' uses inconsistent prefix '{str(v).split(':')[1][:2]}'" for idx, v in variants]
+            if len(observed_prefixes) > 1
+            else []
+        )
         if inconsistent_prefixes:
             raise ValidationError(
                 f"variant column '{column.name}' has {len(inconsistent_prefixes)} inconsistent variant prefixes.",
@@ -97,7 +181,7 @@ def validate_variant_formatting(column: pd.Series, prefixes: list[str], targets:
 
         invalid_prefixes = [
             f"row {idx}: '{v}' uses invalid prefix '{str(v).split(':')[1][:2]}'"
-            for idx, v in enumerate(variants)
+            for idx, v in variants
             if str(v).split(":")[1][:2] not in prefixes
         ]
         if invalid_prefixes:
@@ -108,7 +192,7 @@ def validate_variant_formatting(column: pd.Series, prefixes: list[str], targets:
 
         invalid_accessions = [
             f"accession identifier {str(v).split(':')[0]} from row {idx}, variant {v} not found"
-            for idx, v in enumerate(variants)
+            for idx, v in variants
             if str(v).split(":")[0] not in targets
         ]
         if invalid_accessions:
@@ -119,9 +203,12 @@ def validate_variant_formatting(column: pd.Series, prefixes: list[str], targets:
             )
 
     else:
-        if len(set(v[:2] for v in variants)) > 1:
+        # An unqualified column holds bare HGVS edits, which never contain a space.
+        unqualified_variants = [variant for s in column.dropna() for variant in str(s).split(" ")]
+
+        if len(set(v[:2] for v in unqualified_variants)) > 1:
             raise ValidationError(f"variant column '{column.name}' has inconsistent variant prefixes")
-        if not all(v[:2] in prefixes for v in variants):
+        if not all(v[:2] in prefixes for v in unqualified_variants):
             raise ValidationError(f"variant column '{column.name}' has invalid variant prefixes")
 
 
