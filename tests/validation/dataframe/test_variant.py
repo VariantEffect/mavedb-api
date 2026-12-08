@@ -206,6 +206,18 @@ class TestValidateTransgenicColumn(DfTestCase):
                     targets={"test_nt": self.nt_sequence_test_case, "test_pt": self.pt_sequence_test_case},  # type: ignore
                 )
 
+    def test_validate_hgvs_transgenic_column_multi_target_labels_containing_spaces_are_valid(self):
+        targets = {"Target One": self.nt_sequence_test_case, "Target Two": self.pt_sequence_test_case}
+        columns = [
+            pd.Series(["Target One:g.1A>G", "Target One:g.1A>T"], name=hgvs_nt_column),
+            pd.Series(["Target One:g.1A>G Target One:g.1A>T"], name=hgvs_nt_column),
+            pd.Series(["Target Two:p.Met1Val", "Target Two:p.Met1Leu"], name=hgvs_pro_column),
+        ]
+
+        for column in columns:
+            with self.subTest(column=_label(column)):
+                validate_hgvs_transgenic_column(column, is_index=False, targets=targets)  # type: ignore
+
     # Test when supplied targets do not contain a DNA sequence (only valid for hgvs_nt col)
     def test_valid_columns_invalid_supplied_targets(self):
         for column in self.valid_hgvs_columns_nt_only:
@@ -892,6 +904,27 @@ class TestValidateTransgenicVariant(unittest.TestCase):
                 )
                 assert not valid
                 assert "target sequence mismatch" in error
+
+    def test_validate_transgenic_variant_labels_containing_spaces_are_valid(self):
+        target_sequences = {"Target One": "ATGC", "Target Two": "ATGC"}
+
+        for variant_string in ["Target One:c.1A>G", "Target One:c.1A>G Target Two:c.2T>G"]:
+            with self.subTest(variant_string=variant_string):
+                valid, error = validate_transgenic_variant(0, variant_string, target_sequences, True)
+                assert valid
+                assert error is None
+
+    def test_validate_transgenic_variant_unqualified_variant_is_invalid(self):
+        valid, error = validate_transgenic_variant(0, "c.1A>G", {"Target One": "ATGC"}, True)
+
+        assert not valid
+        assert error is not None
+
+    def test_validate_transgenic_variant_unknown_target_is_invalid(self):
+        valid, error = validate_transgenic_variant(0, "Target Three:c.1A>G", {"Target One": "ATGC"}, True)
+
+        assert not valid
+        assert error is not None
 
 
 class TestValidateGuideSequenceColumn(DfTestCase):
