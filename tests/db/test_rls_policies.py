@@ -34,6 +34,7 @@ ROW_KEYS = {
 }
 
 DATES = {"creation_date": "2026-01-01", "modification_date": "2026-01-01"}
+PUBLISHED = "2026-01-01"
 
 
 @dataclass(frozen=True)
@@ -128,6 +129,7 @@ def records(session):
             f"es_{visibility}",
             extra_metadata="{}",
             private=private,
+            published_date=None if private else PUBLISHED,
             approved=False,
             num_experiments=1,
             created_by_id=seed["owner"],
@@ -143,6 +145,7 @@ def records(session):
             method_text="m",
             extra_metadata="{}",
             private=private,
+            published_date=None if private else PUBLISHED,
             approved=False,
             num_scoresets=1,
             experiment_set_id=seed[f"es_{visibility}"],
@@ -162,6 +165,7 @@ def records(session):
             dataset_columns="{}",
             normalised=False,
             private=private,
+            published_date=None if private else PUBLISHED,
             approved=False,
             num_variants=0,
             experiment_id=seed[f"e_{visibility}"],
@@ -775,6 +779,18 @@ def test_alleles_policy_allele_with_first_published_at_is_visible_without_a_visi
         assert _visible(conn, shared, "mapping_record_alleles") == {"mra_public"}
 
 
+def _publish_private_tree(conn, seed: Seed, published: str) -> None:
+    """Publish the private score set with its experiment and experiment set, as the publish route does.
+
+    The database refuses a public score set under a private experiment (#893).
+    """
+    for table, name in (("experiment_sets", "es_private"), ("experiments", "e_private"), ("scoresets", "s_private")):
+        conn.execute(
+            text(f"UPDATE {table} SET private = false, published_date = :published WHERE id = :id"),
+            {"published": published, "id": seed[name]},
+        )
+
+
 def _first_published(session, seed: Seed, name: str):
     session.expire_all()
     return session.execute(
@@ -789,10 +805,7 @@ def test_first_published_at_link_from_public_score_set_sets_it_and_private_leave
 
 
 def test_first_published_at_publishing_a_score_set_sets_it_for_alleles_it_links(shared, session):
-    session.execute(
-        text("UPDATE scoresets SET private = false, published_date = '2026-02-02' WHERE id = :id"),
-        {"id": shared["s_private"]},
-    )
+    _publish_private_tree(session, shared, "2026-02-02")
     session.commit()
 
     assert str(_first_published(session, shared, "a_private")) == "2026-02-02"
@@ -808,10 +821,7 @@ def test_first_published_at_is_never_overwritten(shared, session):
         ),
         {"mr": shared["mr_private"], "a": shared["a_public"], "s": shared["s_private"]},
     )
-    session.execute(
-        text("UPDATE scoresets SET private = false, published_date = '2030-01-01' WHERE id = :id"),
-        {"id": shared["s_private"]},
-    )
+    _publish_private_tree(session, shared, "2030-01-01")
     session.commit()
 
     assert _first_published(session, shared, "a_public") == before
@@ -844,9 +854,6 @@ def test_first_published_at_publishing_as_the_api_role_sets_it(shared, session, 
     shared.enable(*RECORD_TABLES, *OWNED_TABLES, *SHARED_TABLES)
 
     with _as(login_as, shared, PERSONAS["owner"]) as conn:
-        conn.execute(
-            text("UPDATE scoresets SET private = false, published_date = '2026-02-02' WHERE id = :id"),
-            {"id": shared["s_private"]},
-        )
+        _publish_private_tree(conn, shared, "2026-02-02")
 
     assert str(_first_published(session, shared, "a_private")) == "2026-02-02"

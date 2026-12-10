@@ -2849,7 +2849,7 @@ def test_meta_analysis_single_experiment_set_conflicts_with_other_users_private_
         assert private_value not in response.text
 
     private_experiment_score_sets = session.scalars(
-        select(ScoreSetDbModel).join(ExperimentDbModel).where(ExperimentDbModel.urn == private_experiment_urn)
+        select(ScoreSetDbModel).join(ScoreSetDbModel.experiment).where(ExperimentDbModel.urn == private_experiment_urn)
     ).all()
     assert [ss.urn for ss in private_experiment_score_sets] == [private_meta_score_set["urn"]]
 

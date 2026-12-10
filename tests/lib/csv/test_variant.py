@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from tests.helpers.util.annotation import AlleleSpec, GroupSpec, add_clinvar_control, seed_mapping_record
+from tests.helpers.util.publication import mark_published
 from tests.helpers.util.query_plan import captured_statements
 from tests.helpers.util.score_calibration import add_pathogenicity_calibration
 
@@ -62,8 +63,7 @@ def _add_rangeless_calibration(db, score_set, urn, title):
     would be NA.
     """
     # A public calibration is only readable when its score set is too.
-    score_set.private = False
-    db.add(score_set)
+    mark_published(db, score_set)
 
     calibration = ScoreCalibration(
         score_set_id=score_set.id,
@@ -1309,6 +1309,8 @@ class TestPrivateCalibrationsAreNotDisclosed:
         calibration = add_pathogenicity_calibration(
             session, variant.score_set, [variant], urn=CALIBRATION_URN_1, title="Unpublished Calibration"
         )
+        # A private calibration is never primary (#893).
+        calibration.primary = False
         calibration.private = True
         session.add(calibration)
         session.commit()

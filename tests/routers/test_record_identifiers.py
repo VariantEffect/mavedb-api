@@ -8,7 +8,7 @@ fastapi = pytest.importorskip("fastapi")
 
 from copy import deepcopy
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 
 from mavedb.models.doi_identifier import ExperimentDoiIdentifier, ScoreSetDoiIdentifier
 from mavedb.models.experiment import Experiment
@@ -17,6 +17,7 @@ from mavedb.models.score_set import ScoreSet
 from mavedb.models.target_gene_external_identifier import TargetGeneExternalIdentifier
 from tests.helpers.constants import TEST_MINIMAL_EXPERIMENT, TEST_MINIMAL_SEQ_SCORESET
 from tests.helpers.util.experiment import create_experiment
+from tests.helpers.util.publication import mark_published
 from tests.helpers.util.score_set import create_seq_score_set
 
 
@@ -210,7 +211,7 @@ def test_search_identifiers_on_published_record_visible_to_everyone(
     owner_client, outsider_client, anonymous_client, session, route, text, identifier, make_record, record_model
 ):
     record = make_record(owner_client)
-    session.execute(update(record_model).where(record_model.urn == record["urn"]).values(private=False))
+    mark_published(session, session.scalars(select(record_model).where(record_model.urn == record["urn"])).one())
     session.commit()
 
     anonymous_response = anonymous_client.post(route, json={"text": text})
