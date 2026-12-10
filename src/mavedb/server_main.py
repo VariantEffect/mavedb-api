@@ -1,7 +1,10 @@
 import logging
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
 
 import uvicorn
 from fastapi import Depends, FastAPI
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.openapi.utils import get_openapi
@@ -9,6 +12,8 @@ from pydantic.json_schema import models_json_schema
 from sqlalchemy.orm import configure_mappers
 
 from mavedb import __version__
+from mavedb.db import rls_checks
+from mavedb.db.rls import API_ROLE
 from mavedb.db.session import engine
 from mavedb.db.timeouts import SLOW_STATEMENT_SECONDS, apply_api_timeouts, observe_statements
 from mavedb.lib.exception_handlers import install_exception_handlers
@@ -58,9 +63,17 @@ configure_mappers()
 apply_api_timeouts(engine)
 observe_statements(engine, SLOW_STATEMENT_SECONDS)
 
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    # Starlette only accepts an async lifespan, so the checks' database work runs in a thread.
+    await run_in_threadpool(rls_checks.report_at_startup, "api", engine, API_ROLE)
+    yield
+
+
 # forward_retired_urns is applied to every route, so that one implementation forwards a read of a URN
 # publication has retired wherever that URN points: a record, or any of its sub-resources.
-app = FastAPI(dependencies=[Depends(forward_retired_urns)])
+app = FastAPI(lifespan=lifespan, dependencies=[Depends(forward_retired_urns)])
 # `add_middleware` inserts at the head of the stack, so the *first* call here is the innermost layer.
 # CatchAllErrorMiddleware must sit inside both CORSMiddleware and the context middleware: CORS has to
 # decorate the 500 it produces, and the correlation id it returns comes from the context.

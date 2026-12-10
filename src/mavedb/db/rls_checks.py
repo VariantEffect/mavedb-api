@@ -7,7 +7,8 @@ registries in ``mavedb.db.rls`` and repair nothing. They run in three places:
 - a test against the migrated schema, so a broken setup can't merge;
 - ``python -m mavedb.scripts.check_rls``, a deploy step run as the api's login right after the migration, which
   exits non-zero on any problem;
-- api and worker startup, which alerts and lets the process start.
+- api and worker startup, through ``report_at_startup``, which alerts and lets the process start. It also
+  checks that the process logged in as its own role.
 
 All but ``enforcement_problems`` read only the catalogs and give the same answer to any login.
 
@@ -15,11 +16,19 @@ They catch the known bypasses. They don't catch a policy that's too loose; the d
 canary (#810) do.
 """
 
-from sqlalchemy import Connection, text
+import logging
+
+from sqlalchemy import Connection, Engine, text
 
 from mavedb.db.bootstrap import role_problems, schema_privilege_problems
 from mavedb.db.principal import ACTIVE_ROLES_SETTING, USER_ID_SETTING
 from mavedb.db.rls import API_ROLE, FUNCTIONS, NOT_YET_ENABLED, RELATIONS, WORKER_ROLE, ApiAccess
+from mavedb.lib.slack import send_slack_error, send_slack_message
+
+logger = logging.getLogger(__name__)
+
+# Slack cuts a message's text off at 3,000 characters.
+_ALERT_MAX = 2500
 
 _IN_PUBLIC = "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public'"
 
@@ -195,3 +204,42 @@ def rls_problems(conn: Connection) -> list[str]:
         + enforcement_problems(conn)
         + role_setup_problems(conn)
     )
+
+
+def login_problems(conn: Connection, role: str) -> list[str]:
+    """Return a problem unless ``conn`` is logged in as ``role``.
+
+    The other checks can't see this one. The api on the worker's login has RLS applied to it and owns nothing,
+    and the worker's policies show it every row.
+    """
+    login = conn.execute(text("SELECT current_user")).scalar_one()
+    return [] if login == role else [f"logged in as {login}, not {role}"]
+
+
+def report_at_startup(process: str, engine: Engine, role: str) -> None:
+    """Run the checks as ``process`` starts, and log and alert Slack on any problem. Never raises.
+
+    The process starts either way, so a misfiring check can't take the api or the worker down; the deploy step
+    is what stops a release. Checks that couldn't run alert too, since otherwise silence wouldn't mean sound.
+
+    Args:
+        process: What is starting, for the alert: ``api`` or ``worker``.
+        engine: Connects as the process's own database login.
+        role: The role that login should be.
+    """
+    try:
+        with engine.connect() as conn:
+            problems = login_problems(conn, role) + rls_problems(conn)
+        if not problems:
+            return
+
+        for problem in problems:
+            logger.error(f"Row-level security check failed at {process} startup: {problem}")
+        # Names of tables, functions and roles only. The checks read no row values.
+        alert = f"Row-level security checks failed at {process} startup ({len(problems)}): {'; '.join(problems)}"
+        if len(alert) > _ALERT_MAX:
+            alert = f"{alert[:_ALERT_MAX]}… The log has the rest."
+        send_slack_message(alert)
+    except Exception as err:
+        logger.exception(f"The row-level security checks couldn't run at {process} startup.")
+        send_slack_error(err)

@@ -17,6 +17,7 @@ from ga4gh.vrs.dataproxy import SeqRepoDataProxy
 from httpx import AsyncClient
 from sqlalchemy import Column, Float, Integer, MetaData, String, Table, select
 
+from mavedb.db import rls_checks
 from mavedb.db.principal import bind_principal
 from mavedb.db.session import create_engine, sessionmaker
 from mavedb.deps import get_db, get_seqrepo, get_worker, hgvs_data_provider
@@ -302,6 +303,16 @@ def trusted_signing_key(monkeypatch):
     monkeypatch.setattr(authentication, "ORCID_JWT_SIGNING_PUBLIC_KEY", key.public_pem)
     monkeypatch.setattr(authentication, "ORCID_JWT_AUDIENCE", TEST_JWT_AUDIENCE)
     return key
+
+
+@pytest.fixture(autouse=True)
+def skip_startup_rls_checks(monkeypatch):
+    """Keep app startup from running the RLS checks (#824) on every test client.
+
+    They connect with the ``DB_*`` environment variables, not to the test's database.
+    ``tests/db/test_rls_checks.py`` runs them, and the startup hooks, against it.
+    """
+    monkeypatch.setattr(rls_checks, "report_at_startup", lambda process, engine, role: None)
 
 
 @pytest.fixture()

@@ -7,14 +7,18 @@ uncommitted transaction. The enforcement check depends on the login, so its test
 
 # ruff: noqa: E402
 
+import asyncio
 import uuid
+from unittest.mock import patch
 
 import pytest
 
 pytest.importorskip("psycopg2")
 
+from fastapi.testclient import TestClient
 from sqlalchemy import text
 
+from mavedb import server_main
 from mavedb.db import bootstrap, rls_checks
 from mavedb.db.rls import API_ROLE, CARVE_OUT, FUNCTIONS, GUARDED, NOT_YET_ENABLED, OWNER_ROLE, RELATIONS, WORKER_ROLE
 from mavedb.db.rls import Function as FunctionEntry
@@ -22,12 +26,14 @@ from mavedb.db.rls_checks import (
     enforcement_problems,
     function_problems,
     materialized_view_problems,
+    report_at_startup,
     rls_problems,
     role_setup_problems,
     table_problems,
     view_problems,
     worker_policy_problems,
 )
+from mavedb.worker.settings import lifecycle
 
 pytestmark = pytest.mark.integration
 
@@ -66,6 +72,13 @@ def as_owner(session):
         session.execute(text("RESET ROLE"))
 
     return _as_owner
+
+
+@pytest.fixture
+def slack_messages():
+    """Capture the text of each Slack message at the webhook boundary."""
+    with patch("mavedb.lib.slack._send_slack_blocks") as mocked:
+        yield lambda: [call.kwargs["fallback_text"] for call in mocked.call_args_list]
 
 
 class TestSoundDatabase:
@@ -282,3 +295,75 @@ class TestEnforcementProblems:
 
     def test_enforcement_problems_login_that_skips_rls_is_reported(self, session, private_record):
         assert _naming(enforcement_problems(session.connection()), "experiment_sets")
+
+
+class TestReportAtStartup:
+    def test_report_at_startup_sound_database_sends_no_alert(self, login_as, slack_messages):
+        report_at_startup("api", login_as(API_ROLE), API_ROLE)
+
+        assert slack_messages() == []
+
+    def test_report_at_startup_problem_sends_one_alert_naming_the_object(self, session, login_as, slack_messages):
+        session.execute(text("CREATE TABLE widgets (id int)"))
+        session.execute(text("CREATE VIEW v_peek AS SELECT id FROM widgets"))
+        session.commit()
+
+        report_at_startup("worker", login_as(WORKER_ROLE), WORKER_ROLE)
+
+        (message,) = slack_messages()
+        assert "worker" in message and "widgets" in message and "v_peek" in message
+
+    @pytest.mark.parametrize(
+        ("process", "login", "role"),
+        [("api", WORKER_ROLE, API_ROLE), ("worker", API_ROLE, WORKER_ROLE)],
+        ids=["api-as-the-worker", "worker-as-the-api"],
+    )
+    def test_report_at_startup_login_as_another_role_sends_an_alert_naming_both(
+        self, login_as, slack_messages, process, login, role
+    ):
+        report_at_startup(process, login_as(login), role)
+
+        (message,) = slack_messages()
+        assert process in message and login in message and role in message
+
+    def test_report_at_startup_checks_that_cannot_run_alert_without_raising(self, login_as, slack_messages):
+        report_at_startup("api", login_as(API_ROLE, database="no_such_database"), API_ROLE)
+
+        (message,) = slack_messages()
+        assert "OperationalError" in message
+        assert "no_such_database" not in message
+
+
+@pytest.fixture
+def unlisted_table(session):
+    session.execute(text("CREATE TABLE widgets (id int)"))
+    session.commit()
+
+
+@pytest.fixture
+def startup_checks(monkeypatch):
+    """Undo the suite-wide stub, so the startup hooks run the real checks."""
+    monkeypatch.setattr(rls_checks, "report_at_startup", report_at_startup)
+
+
+@pytest.mark.usefixtures("startup_checks", "unlisted_table")
+class TestStartupHooks:
+    def test_api_startup_with_a_problem_alerts_and_still_serves(self, login_as, slack_messages, monkeypatch):
+        monkeypatch.setattr(server_main, "engine", login_as(API_ROLE))
+
+        with TestClient(server_main.app) as client:
+            response = client.get("/api/v1/api/version")
+
+        assert response.status_code == 200
+        (message,) = slack_messages()
+        assert "api" in message and "widgets" in message
+
+    def test_worker_startup_with_a_problem_alerts_and_still_starts(self, login_as, slack_messages, monkeypatch):
+        monkeypatch.setattr(lifecycle, "engine", login_as(WORKER_ROLE))
+        ctx: dict = {}
+
+        asyncio.run(lifecycle.startup(ctx))
+        ctx["pool"].shutdown()
+
+        (message,) = slack_messages()
+        assert "worker" in message and "widgets" in message
