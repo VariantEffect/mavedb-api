@@ -70,6 +70,12 @@ jobs:
       env:
         DB_USERNAME: mavedb_migrate
         DB_PASSWORD: migrate
+    # As a deploy does next: check as the api's login that row-level security can't be bypassed.
+    - run: psql "postgresql://postgres:postgres@localhost:5432/mavedb" -c "ALTER ROLE mavedb_api PASSWORD 'api'"
+    - run: poetry run python -m mavedb.scripts.check_rls
+      env:
+        DB_USERNAME: mavedb_api
+        DB_PASSWORD: api
     - name: Check there is exactly one head
       run: test "$(poetry run alembic heads | wc -l)" -eq 1
     - name: Check the policy snapshot matches the migrations
