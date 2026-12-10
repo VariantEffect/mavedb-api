@@ -156,6 +156,58 @@ RELATIONS: dict[str, Relation] = {
 }
 
 
+# GUARDED tables whose policies exist but aren't enforced yet, because row-level security isn't enabled on them.
+# The pilot (#825) and the rollout (#878) enable a table and take it off this list in the same change, and the
+# checks (#824) fail while the two disagree. A new GUARDED table joins the list only until the rollout empties
+# it; after that, the migration that creates one enables it.
+NOT_YET_ENABLED: frozenset[str] = frozenset(
+    {
+        "scoresets",
+        "experiments",
+        "experiment_sets",
+        "collections",
+        "score_calibrations",
+        "variants",
+        "target_genes",
+        "target_sequences",
+        "target_accessions",
+        "target_gene_external_identifiers",
+        "target_gene_mappings",
+        "mapping_records",
+        "mapping_record_alleles",
+        "projection_groups",
+        "score_calibration_functional_classifications",
+        "score_calibration_functional_classification_variants",
+        "score_calibration_publication_identifiers",
+        "calibration_controls",
+        "scoreset_publication_identifiers",
+        "experiment_publication_identifiers",
+        "scoreset_doi_identifiers",
+        "experiment_doi_identifiers",
+        "experiment_set_doi_identifiers",
+        "scoreset_sra_identifiers",
+        "experiment_sra_identifiers",
+        "experiment_set_sra_identifiers",
+        "experiment_controlled_keywords",
+        "scoreset_meta_analysis_sources",
+        "collection_score_sets",
+        "collection_experiments",
+        "urn_redirects",
+        "pipelines",
+        "job_runs",
+        "job_dependencies",
+        "alleles",
+        "vep_allele_consequences",
+        "clinvar_allele_links",
+        "gnomad_allele_links",
+        "clinvar_controls",
+        "gnomad_variants",
+        "variant_translations",
+        "publication_identifiers",
+    }
+)
+
+
 # Every function the owner owns in the schema, by name, covering all its overloads. Only the listed roles may
 # execute one. A SECURITY DEFINER function runs as the owner, so it gets one executor and a reason, and pins its
 # search_path; one that doesn't pin it gets no executors.

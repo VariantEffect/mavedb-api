@@ -28,6 +28,7 @@ from mavedb.db.rls import (
     WORKER_ROLE,
     ApiAccess,
 )
+from mavedb.db.rls_checks import rls_problems
 from mavedb.db.view import REFRESH_MAT_VIEWS_FUNCTION, refresh_all_mat_views
 from tests.conftest import TEST_ROLE_PASSWORD
 
@@ -906,6 +907,11 @@ class TestMigrationReplay:
             ).scalars()
 
             assert sorted(enabled) == []
+
+    def test_upgrade_leaves_the_rls_checks_nothing_to_report(self, replayed_database, login_as):
+        # As the deploy step runs them (#824): on the api's login, right after the upgrade.
+        with login_as(API_ROLE, replayed_database.url.database).connect() as conn:
+            assert rls_problems(conn) == []
 
     def test_upgrade_grants_match_the_registry(self, replayed_database):
         # The baseline is dumped without privileges, so these grants have to come from rls.py alone. A grant
