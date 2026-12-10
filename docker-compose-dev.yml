@@ -8,14 +8,19 @@ services:
       target: application
     command: bash -c "uvicorn mavedb.server_main:app --host 0.0.0.0 --port 8000 --reload"
     depends_on:
-      - db
-      - redis
-      - moto-init
+      db-setup:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+      moto-init:
+        condition: service_started
     env_file:
       - settings/.env.dev
     environment:
       DB_HOST: db
       DB_PORT: 5432
+      DB_USERNAME: mavedb_api
+      DB_PASSWORD: &local-role-password mavedb-local
       REDIS_IP: redis
       REDIS_PORT: 6379
       REDIS_SSL: "false"
@@ -43,6 +48,8 @@ services:
     environment:
       DB_HOST: db
       DB_PORT: 5432
+      DB_USERNAME: mavedb_worker
+      DB_PASSWORD: *local-role-password
       REDIS_IP: redis
       REDIS_PORT: 6379
       REDIS_SSL: "false"
@@ -57,9 +64,12 @@ services:
       - ../variant-annotation:/variant-annotation
       - mavedb-seqrepo-dev:/usr/local/share/seqrepo
     depends_on:
-      - db
-      - redis
-      - moto-init
+      db-setup:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+      moto-init:
+        condition: service_started
 
   # Runs only start_pipeline and create_variants_for_score_set (the fast-lane queue), as in production, so
   # variant creation never waits behind mapping jobs on the main worker.
@@ -105,6 +115,30 @@ services:
       - "5434:5432"
     volumes:
       - mavedb-data-dev-15:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 2s
+      retries: 30
+
+  # One-shot, before the api and workers start: sets the database up for the production roles, then
+  # migrates as mavedb_migrate, as a deploy does. Safe to re-run; `run --rm db-setup` after pulling migrations.
+  db-setup:
+    image: mavedb-api/mavedb-api:dev
+    command: bash -c "python -m mavedb.scripts.setup_local_database --commit && alembic upgrade head"
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - settings/.env.dev
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USERNAME: mavedb_migrate
+      DB_PASSWORD: *local-role-password
+      PYTHONPATH: "/variant-annotation:/code/src"
+    volumes:
+      - .:/code
+      - ../variant-annotation:/variant-annotation
 
   redis:
     image: redis:7.2.3
