@@ -163,11 +163,11 @@ class TestFunctionProblems:
 
         assert _naming(function_problems(session.connection()), "search_path")
 
-    def test_function_problems_definer_owned_by_another_role_is_reported(self, session):
+    def test_function_problems_definer_owned_by_another_role_is_reported(self, admin_session):
         # Created by the superuser, so the owner's default privileges don't close it to PUBLIC.
-        session.execute(text(DEFINER))
+        admin_session.execute(text(DEFINER))
 
-        assert len(_naming(function_problems(session.connection()), "mavedb_peek")) == 2
+        assert len(_naming(function_problems(admin_session.connection()), "mavedb_peek")) == 2
 
 
 class TestViewProblems:
@@ -226,26 +226,26 @@ class TestWorkerPolicyProblems:
 
 class TestRoleSetupProblems:
     @pytest.mark.parametrize("role", [API_ROLE, WORKER_ROLE])
-    def test_role_setup_problems_role_owning_a_table_is_reported(self, session, role):
-        session.execute(text("CREATE TABLE widgets (id int)"))
-        session.execute(text(f"ALTER TABLE widgets OWNER TO {role}"))
+    def test_role_setup_problems_role_owning_a_table_is_reported(self, admin_session, role):
+        admin_session.execute(text("CREATE TABLE widgets (id int)"))
+        admin_session.execute(text(f"ALTER TABLE widgets OWNER TO {role}"))
 
-        assert _naming(role_setup_problems(session.connection()), f"{role} owns")
+        assert _naming(role_setup_problems(admin_session.connection()), f"{role} owns")
 
-    def test_role_setup_problems_api_able_to_create_objects_is_reported(self, session):
-        session.execute(text(f"GRANT CREATE ON SCHEMA public TO {API_ROLE}"))
+    def test_role_setup_problems_api_able_to_create_objects_is_reported(self, admin_session):
+        admin_session.execute(text(f"GRANT CREATE ON SCHEMA public TO {API_ROLE}"))
 
-        assert _naming(role_setup_problems(session.connection()), API_ROLE)
+        assert _naming(role_setup_problems(admin_session.connection()), API_ROLE)
 
-    def test_role_setup_problems_api_role_in_another_role_is_reported(self, session, monkeypatch):
+    def test_role_setup_problems_api_role_in_another_role_is_reported(self, admin_session, monkeypatch):
         # Roles belong to the whole cluster, which other tests share, so the membership goes to a stand-in for
         # the api's role that this transaction creates and never commits.
         role = f"mavedb_test_api_{uuid.uuid4().hex[:8]}"
-        session.execute(text(f"CREATE ROLE {role} LOGIN IN ROLE pg_read_all_data"))
+        admin_session.execute(text(f"CREATE ROLE {role} LOGIN IN ROLE pg_read_all_data"))
         monkeypatch.setattr(bootstrap, "API_ROLE", role)
         monkeypatch.setattr(rls_checks, "API_ROLE", role)
 
-        assert _naming(role_setup_problems(session.connection()), "pg_read_all_data")
+        assert _naming(role_setup_problems(admin_session.connection()), "pg_read_all_data")
 
 
 @pytest.fixture
