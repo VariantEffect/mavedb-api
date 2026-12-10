@@ -48,6 +48,12 @@ Migrations run as `mavedb_migrate`, which runs as `mavedb_owner`, so every objec
 
 So a migration never grants or revokes (`bin/check-migrations` refuses it). A new table, view or function gets no privileges until it has an entry in `rls.py`, which also says whether row-level security decides which rows the api sees. CI fails while anything in the schema has no entry.
 
+A migration that enables row-level security on a table also takes the table off `NOT_YET_ENABLED` in `rls.py`. The checks in `src/mavedb/db/rls_checks.py` fail CI while the schema and `rls.py` disagree: a table without RLS that isn't listed, a view that isn't `security_invoker`, an unlisted materialized view or `SECURITY DEFINER` function. A deploy runs the same checks as `mavedb_api` right after the upgrade, and stops if the command exits non-zero:
+
+```bash
+poetry run python -m mavedb.scripts.check_rls
+```
+
 The upgrade stops if the database was never set up for the roles, or if a role has privileges the bootstrap doesn't give it. A new database, including a local one, needs setting up once, as the master user (`postgres` locally):
 
 ```bash
