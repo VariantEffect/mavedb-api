@@ -17,10 +17,10 @@ from ga4gh.vrs.dataproxy import SeqRepoDataProxy
 from httpx import AsyncClient
 from sqlalchemy import Column, Float, Integer, MetaData, String, Table, select
 
+from mavedb import deps
 from mavedb.db import rls_checks
-from mavedb.db.principal import bind_principal
 from mavedb.db.session import create_engine, sessionmaker
-from mavedb.deps import get_db, get_seqrepo, get_worker, hgvs_data_provider
+from mavedb.deps import get_seqrepo, get_worker, hgvs_data_provider
 from mavedb.lib import authentication
 from mavedb.lib.gnomad import gnomad_table_name
 from mavedb.lib.types.workflow import JobExecutionOutcome
@@ -316,15 +316,9 @@ def skip_startup_rls_checks(monkeypatch):
 
 
 @pytest.fixture()
-def app_(session, data_provider, arq_redis, seqrepo_root_dir, trusted_signing_key):
-    def override_get_db():
-        try:
-            yield session
-        finally:
-            session.close()
-            # Production gives each request a new session. This one is shared, so drop the caller it was bound to,
-            # or the test's own queries and the next request's first transaction would run as them.
-            bind_principal(session, None)
+def app_(api_sessions, monkeypatch, data_provider, arq_redis, seqrepo_root_dir, trusted_signing_key):
+    # The real get_db, opening a new session per request as the api's role, as it does in production.
+    monkeypatch.setattr(deps, "SessionLocal", api_sessions)
 
     async def override_get_worker():
         yield arq_redis
@@ -336,7 +330,6 @@ def app_(session, data_provider, arq_redis, seqrepo_root_dir, trusted_signing_ke
         sr = _create_seqrepo(seqrepo_root_dir)
         yield sr
 
-    app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_worker] = override_get_worker
     app.dependency_overrides[hgvs_data_provider] = override_hgvs_data_provider
     app.dependency_overrides[get_seqrepo] = override_seqrepo
