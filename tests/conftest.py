@@ -1,9 +1,11 @@
 import logging  # noqa: F401
 import os
+import subprocess
 import sys
 import time
 from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
 from unittest import mock
 
 import email_validator
@@ -20,10 +22,8 @@ from sqlalchemy.pool import NullPool
 # This ensures ClinGen API caching uses in-memory cache instead of Redis during tests
 os.environ.setdefault("CLINGEN_CACHE_BACKEND", "memory")
 
-from mavedb.db.base import Base
-from mavedb.db.bootstrap import apply_grants, bootstrap_cluster, bootstrap_database
+from mavedb.db.bootstrap import bootstrap_cluster, bootstrap_database
 from mavedb.db.errors import translate_database_errors
-from mavedb.db.policy_snapshot import SNAPSHOT_PATH
 from mavedb.db.rls import API_ROLE, MIGRATE_ROLE, OWNER_ROLE, WORKER_ROLE
 from mavedb.lib.logging.context import set_strict_collisions
 from mavedb.models import *  # noqa: F403
@@ -76,6 +76,11 @@ email_validator.TEST_ENVIRONMENT = True
 # harness does, on the test cluster only.
 TEST_ROLE_PASSWORD = "mavedb-test-only"
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+SEEDED_TABLES = ("controlled_keywords", "licenses", "mondo_terms", "roles")
+"""Tables the baseline migration fills with vocabulary, emptied in the test template."""
+
 
 def _bootstrap_cluster(engine):
     """
@@ -114,8 +119,9 @@ def _bootstrap_cluster(engine):
 def _load_schema(host, port, user, dbname, password):
     """Build the schema once into the server's template database, which each test's database is cloned from.
 
-    The roles and grants are applied as they are in a deployed database, with the schema built as the owner,
-    as a migration would. Clones inherit the grants and default privileges.
+    It's built the way a deployed database is: the roles and the database's grants first, then
+    ``alembic upgrade head`` as the migration role, which applies the grants after the last migration. Clones
+    inherit the grants and default privileges.
     """
     engine = create_engine(
         URL.create("postgresql+psycopg2", username=user, password=password, host=host, port=port, database=dbname),
@@ -124,22 +130,33 @@ def _load_schema(host, port, user, dbname, password):
     _bootstrap_cluster(engine)
     with engine.begin() as conn:
         bootstrap_database(conn)
-        conn.execute(text(f"SET LOCAL ROLE {OWNER_ROLE}"))
-        Base.metadata.create_all(bind=conn)
-        # The models can't declare policies. The snapshot holds the ones the migrations create, and a test
-        # checks it against a replay of them.
-        conn.exec_driver_sql(SNAPSHOT_PATH.read_text())
+    engine.dispose()
 
-    # Create a unique index for the published_variants_materialized_view to
-    # enforce uniqueness on (variant_id, mapping_record_id, score_set_id). This
-    # allows us to test mat view refreshes that require this constraint.
+    migrate_env = {
+        **os.environ,
+        "DB_HOST": str(host),
+        "DB_PORT": str(port),
+        "DB_DATABASE_NAME": dbname,
+        "DB_USERNAME": MIGRATE_ROLE,
+        "DB_PASSWORD": TEST_ROLE_PASSWORD,
+    }
+    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=REPO_ROOT, env=migrate_env, check=True)
+
+    # The fixtures add the vocabulary each test needs, so clear what the baseline migration seeds. A table a
+    # later migration seeds fails its fixtures' inserts until it's listed here.
+    engine = create_engine(
+        URL.create(
+            "postgresql+psycopg2",
+            username=MIGRATE_ROLE,
+            password=TEST_ROLE_PASSWORD,
+            host=host,
+            port=port,
+            database=dbname,
+        ),
+        poolclass=NullPool,
+    )
     with engine.begin() as conn:
-        conn.execute(
-            text("""CREATE UNIQUE INDEX IF NOT EXISTS published_variants_mv_unique_idx
-            ON published_variants_materialized_view (variant_id, mapping_record_id, score_set_id)"""),
-        )
-        apply_grants(conn)
-
+        conn.execute(text(f"TRUNCATE {', '.join(SEEDED_TABLES)} RESTART IDENTITY CASCADE"))
     engine.dispose()
 
 
