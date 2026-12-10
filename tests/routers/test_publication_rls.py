@@ -2,7 +2,7 @@
 
 """Citing publications under the row-level security policy on ``publication_identifiers`` (#945, #809).
 
-The requests run as the api's login with the caller's principal, and RLS enabled on the publications, the
+The requests run as the api's login with the caller's principal, with RLS enabled on the publications, the
 citation tables and the records they read, so a publication is visible only when a record the caller can see
 cites it.
 """
@@ -10,13 +10,14 @@ cites it.
 from contextlib import contextmanager
 
 import pytest
-from sqlalchemy import event, func, select, text
+from sqlalchemy import func, select, text
 
 arq = pytest.importorskip("arq")
 cdot = pytest.importorskip("cdot")
 fastapi = pytest.importorskip("fastapi")
 
-from mavedb.db.rls import API_ROLE
+from mavedb.db.principal import bind_principal
+from mavedb.lib.types.authentication import UserData
 from mavedb.models.publication_identifier import PublicationIdentifier
 from mavedb.models.score_set import ScoreSet
 from mavedb.models.user import User
@@ -39,32 +40,42 @@ ENFORCING = (
 
 
 @pytest.fixture
-def as_api_role(session, setup_router_db):
-    """Enable RLS, and return a context manager that runs the requests inside it as the api role."""
-    for table in ENFORCING:
-        session.execute(text(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
-    session.commit()
+def enforcing(session, setup_router_db):
+    """Return a context manager that turns RLS on for ``ENFORCING`` while it's open.
 
-    caller_id = session.scalars(select(User.id).filter_by(username=TEST_USER["username"])).one()
+    Requests run as the api's login with the caller's principal either way; outside it they see every row.
+    """
 
-    def switch_role(session, transaction, connection):
-        connection.exec_driver_sql(
-            f"SET LOCAL ROLE {API_ROLE}; SELECT set_config('app.user_id', '{caller_id}', true), "
-            "set_config('app.active_roles', '{}', true)"
-        )
+    def set_rls(state: str) -> None:
+        for table in ENFORCING:
+            session.execute(text(f"ALTER TABLE {table} {state} ROW LEVEL SECURITY"))
+        session.commit()
 
     @contextmanager
-    def acting():
-        # Start the next transaction, which each request opens, inside the role.
-        session.commit()
-        event.listen(session, "after_begin", switch_role)
+    def rls_on():
+        set_rls("ENABLE")
         try:
             yield
         finally:
-            event.remove(session, "after_begin", switch_role)
-            session.rollback()
+            set_rls("DISABLE")
 
-    return acting
+    return rls_on
+
+
+@pytest.fixture
+def rows_visible_to_caller(api_sessions, session, setup_router_db):
+    """Return ``publication_rows`` as ``TEST_USER``'s requests see them, read as the api's login.
+
+    Each read is its own transaction, so it holds no lock that would stop ``enforcing`` turning RLS off.
+    """
+    caller = session.scalars(select(User).filter_by(username=TEST_USER["username"])).one()
+
+    def read(db_name, identifier):
+        with api_sessions() as caller_session:
+            bind_principal(caller_session, UserData(caller, []))
+            return publication_rows(caller_session, db_name, identifier)
+
+    return read
 
 
 def publication_rows(session, db_name, identifier):
@@ -83,7 +94,7 @@ def cited_keys(score_set):
     indirect=["mock_publication_fetch"],
 )
 def test_cite_publication_cited_only_by_another_users_private_record_reuses_it(
-    client, session, as_api_role, mock_publication_fetch
+    client, session, rows_visible_to_caller, enforcing, mock_publication_fetch
 ):
     publication = {"dbName": "PubMed", "identifier": TEST_PUBMED_IDENTIFIER}
     experiment = create_experiment(client)
@@ -91,8 +102,8 @@ def test_cite_publication_cited_only_by_another_users_private_record_reuses_it(
     change_ownership(session, others["urn"], ScoreSet)
     (stored,) = publication_rows(session, "PubMed", TEST_PUBMED_IDENTIFIER)
 
-    with as_api_role():
-        assert publication_rows(session, "PubMed", TEST_PUBMED_IDENTIFIER) == []
+    with enforcing():
+        assert rows_visible_to_caller("PubMed", TEST_PUBMED_IDENTIFIER) == []
         score_set = create_seq_score_set(
             client, experiment["urn"], update={"primaryPublicationIdentifiers": [publication]}
         )
@@ -106,10 +117,10 @@ def test_cite_publication_cited_only_by_another_users_private_record_reuses_it(
     [({"dbName": "bioRxiv", "identifier": f"{TEST_BIORXIV_IDENTIFIER}"})],
     indirect=["mock_publication_fetch"],
 )
-def test_cite_publication_new_to_mavedb_stores_and_cites_it(client, session, as_api_role, mock_publication_fetch):
+def test_cite_publication_new_to_mavedb_stores_and_cites_it(client, session, enforcing, mock_publication_fetch):
     experiment = create_experiment(client)
 
-    with as_api_role():
+    with enforcing():
         score_set = create_seq_score_set(
             client,
             experiment["urn"],
@@ -126,14 +137,14 @@ def test_cite_publication_new_to_mavedb_stores_and_cites_it(client, session, as_
     indirect=["mock_publication_fetch"],
 )
 def test_cite_new_publication_in_both_lists_fetches_it_once(
-    client, session, as_api_role, mock_publication_fetch, requests_mock
+    client, session, enforcing, mock_publication_fetch, requests_mock
 ):
     """The row stored for one list stays hidden until its citation commits, so the lists must resolve together."""
     publication = {"dbName": "bioRxiv", "identifier": TEST_BIORXIV_IDENTIFIER}
     experiment = create_experiment(client)
     requests_mock.reset_mock()
 
-    with as_api_role():
+    with enforcing():
         score_set = create_seq_score_set(
             client,
             experiment["urn"],
@@ -150,7 +161,7 @@ def test_cite_new_publication_in_both_lists_fetches_it_once(
     indirect=["mock_publication_fetch"],
 )
 def test_search_external_publication_hidden_matches_publication_not_in_mavedb(
-    client, session, as_api_role, mock_publication_fetch
+    client, session, enforcing, mock_publication_fetch
 ):
     def search():
         response = client.post("/api/v1/publication-identifiers/search-external", json={"text": TEST_PUBMED_IDENTIFIER})
@@ -162,7 +173,7 @@ def test_search_external_publication_hidden_matches_publication_not_in_mavedb(
     stored.title = "Stored, not fetched"
     session.commit()
     visible = search()
-    with as_api_role():
+    with enforcing():
         hidden = search()
     session.execute(PublicationIdentifier.__table__.delete())
     session.commit()

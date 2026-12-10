@@ -16,7 +16,7 @@ import jsonschema
 import pandas as pd
 import pytest
 from humps import camelize
-from sqlalchemy import insert, select, text
+from sqlalchemy import event, insert, select, text
 
 arq = pytest.importorskip("arq")
 cdot = pytest.importorskip("cdot")
@@ -6598,14 +6598,23 @@ def _get_streamed(client, path, on_body):
     asyncio.run(app(scope, receive, send))
 
 
-def test_get_lean_variants_sends_rows_before_the_last_row_is_read(client, session, setup_router_db):
+def _record_request_sessions(api_sessions):
+    """Return a list that collects each request's database session as its transaction begins."""
+    opened = []
+    event.listen(api_sessions, "after_begin", lambda session, transaction, connection: opened.append(session))
+    return opened
+
+
+def test_get_lean_variants_sends_rows_before_the_last_row_is_read(client, session, api_sessions, setup_router_db):
     score_set, count = _seed_past_one_lean_batch(client, session)
+    request_sessions = _record_request_sessions(api_sessions)
 
     # Each chunk, with whether the query's cursor still had rows to read when the chunk was sent.
     chunks = []
 
     def on_body(body):
-        open_cursors = session.execute(text("SELECT count(*) FROM pg_cursors")).scalar_one()
+        # pg_cursors lists only its own connection's cursors, so ask the request's.
+        open_cursors = request_sessions[-1].execute(text("SELECT count(*) FROM pg_cursors")).scalar_one()
         chunks.append((body, open_cursors > 0))
 
     _get_streamed(client, f"/api/v1/score-sets/{score_set['urn']}/variants", on_body)
@@ -6626,18 +6635,21 @@ def test_stream_lean_variants_stream_sent_logs_its_duration():
     assert context["stream_duration_ns"] >= 0
 
 
-def test_get_lean_variants_failure_mid_stream_never_closes_the_array(client, session, setup_router_db):
+def test_get_lean_variants_failure_mid_stream_never_closes_the_array(
+    client, session, api_sessions, admin_session, setup_router_db
+):
     score_set, _ = _seed_past_one_lean_batch(client, session)
+    request_sessions = _record_request_sessions(api_sessions)
 
     sent = []
 
     def on_body(body):
         sent.append(body)
         if b"variantUrn" in body and sum(b"variantUrn" in b for b in sent) == 1:
-            # The stream's database connection drops once the first batch is on the wire.
-            stream_pid = session.connection().connection.dbapi_connection.get_backend_pid()
-            with session.get_bind().connect() as other:
-                other.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": stream_pid})
+            # The stream's database connection drops once the first batch is on the wire. Ending another
+            # role's backend takes a superuser.
+            stream_pid = request_sessions[-1].connection().connection.dbapi_connection.get_backend_pid()
+            admin_session.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": stream_pid})
 
     # ConnectionDropped has a handler, so once the response has started Starlette re-raises it as a RuntimeError.
     with (

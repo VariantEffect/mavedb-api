@@ -186,28 +186,65 @@ def strict_logging_context():
     set_strict_collisions(False)
 
 
-@pytest.fixture()
-def session(postgresql):
-    # Un-comment this line to log all database queries:
-    # logging.getLogger("sqlalchemy.engine").setLevel(logging.INFO)
-
-    connection = URL.create(
+def _url(postgresql, username: str, password: str | None) -> URL:
+    return URL.create(
         "postgresql+psycopg2",
-        username=postgresql.info.user,
-        password=postgresql.info.password or None,
+        username=username,
+        password=password,
         host=postgresql.info.host,
         port=postgresql.info.port,
         database=postgresql.info.dbname,
     )
 
+
+@pytest.fixture()
+def session(postgresql):
+    """The test's own session, logged in as the migration role, which acts as the owner of every table.
+
+    It sets up and inspects data the way a migration or deploy step would: it sees every row, and row-level
+    security doesn't apply to it. Requests run on their own ``mavedb_api`` connections (``api_sessions``), so
+    they see only what this session has committed, and a lock it holds blocks them.
+    """
+    # Un-comment this line to log all database queries:
+    # logging.getLogger("sqlalchemy.engine").setLevel(logging.INFO)
+
     # The database is a fresh clone of the schema template and is dropped after the test, so there's
     # no create_all or drop_all here. A pooled engine reuses one connection across commits instead of
     # reconnecting after each; under xdist, reconnecting overwhelms Docker's port forwarding.
     # hide_parameters matches the production engine, so tests see the same exception text it produces.
-    engine = create_engine(connection, echo=False, hide_parameters=True)
+    engine = create_engine(_url(postgresql, MIGRATE_ROLE, TEST_ROLE_PASSWORD), echo=False, hide_parameters=True)
     translate_database_errors(engine)
     session = sessionmaker(autocommit=False, autoflush=False, bind=engine)()
 
+    try:
+        yield session
+    finally:
+        session.close()
+        engine.dispose()
+
+
+@pytest.fixture
+def api_sessions(postgresql):
+    """A sessionmaker logged in as the api's role, configured like production's ``SessionLocal``."""
+    engine = create_engine(_url(postgresql, API_ROLE, TEST_ROLE_PASSWORD), hide_parameters=True)
+    translate_database_errors(engine)
+    yield sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    engine.dispose()
+
+
+@pytest.fixture
+def admin_session(postgresql):
+    """A superuser session, for the few setups no application role may run, such as creating a role.
+
+    Never make a request's assertions depend on it: anything it can do, the deployed api can't.
+    """
+    engine = create_engine(
+        _url(postgresql, postgresql.info.user, postgresql.info.password or None),
+        poolclass=NullPool,
+        hide_parameters=True,
+    )
+    translate_database_errors(engine)
+    session = sessionmaker(autocommit=False, autoflush=False, bind=engine)()
     try:
         yield session
     finally:
@@ -557,13 +594,14 @@ names those), and ``on_conflict`` the UPDATE policy's USING expression on the ro
 
 
 @pytest.fixture
-def raise_insufficient_privilege(session):
+def raise_insufficient_privilege(admin_session):
     """Return a function that runs one of ``INSUFFICIENT_PRIVILEGE_FORMS`` as a role with no privileges.
 
-    The test suite connects as a superuser, which RLS ignores, so this switches to a fresh role and writes to
-    a scratch table with RLS enabled. Everything is created in the test's transaction and rolled back with
-    it. The role name is unique because roles are shared by every database on the server.
+    Creating a role takes a superuser, so this runs on ``admin_session``: it switches to a fresh role and
+    writes to a scratch table with RLS enabled. Everything is created in that session's transaction and
+    rolled back with it. The role name is unique because roles are shared by every database on the server.
     """
+    session = admin_session
     role = f"rls_probe_{os.urandom(4).hex()}"
     session.execute(text(f"CREATE ROLE {role} NOLOGIN"))
     session.execute(text("CREATE TABLE rls_probe (id integer PRIMARY KEY, note text)"))

@@ -125,16 +125,18 @@ def test_create_score_calibration_duplicate_replacement_conflicts_without_naming
     assert draft.json()["urn"] not in response.text
 
 
-def test_create_score_calibration_concurrent_replacement_conflicts(client, versioned_calibration_context, session):
+def test_create_score_calibration_concurrent_replacement_conflicts(
+    client, versioned_calibration_context, session, api_sessions
+):
     original, payload = versioned_calibration_context
     predecessor = session.scalar(select(CalibrationDbModel).where(CalibrationDbModel.urn == original["urn"]))
     predecessor_id, score_set_id = predecessor.id, predecessor.score_set_id
     disease_term_id, user_id = predecessor.disease_term_id, predecessor.created_by_id
 
     # Another request's replacement lands after this request's duplicate check but before its commit.
-    @event.listens_for(session, "before_commit", once=True)
-    def add_competing_replacement(session):
-        session.add(
+    @event.listens_for(api_sessions, "before_commit", once=True)
+    def add_competing_replacement(request_session):
+        request_session.add(
             CalibrationDbModel(
                 score_set_id=score_set_id,
                 title="Competing replacement",
