@@ -1,7 +1,18 @@
 from datetime import date
 from typing import TYPE_CHECKING, List, Optional
 
-from sqlalchemy import Boolean, Column, Date, Enum, ForeignKey, Integer, String
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Column,
+    Computed,
+    Date,
+    Enum,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Integer,
+    String,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.associationproxy import AssociationProxy, association_proxy
 from sqlalchemy.orm import Mapped, relationship
@@ -55,6 +66,24 @@ score_sets_meta_analysis_score_sets_association_table = Table(
 
 class ScoreSet(Base):
     __tablename__ = "scoresets"
+    __table_args__ = (
+        CheckConstraint("private = (published_date IS NULL)", name="ck_scoresets_private_until_published"),
+        # False once the score set is public and null while it's private. A foreign key with a null column isn't
+        # checked, so the key below requires a public experiment only of a public score set (#893).
+        Column(
+            "experiment_must_be_public", Boolean, Computed("CASE WHEN private THEN NULL ELSE false END", persisted=True)
+        ),
+        # Deferred, so publishing can update the score set and its parents in any order within one transaction.
+        ForeignKeyConstraint(
+            ["experiment_id", "experiment_must_be_public"],
+            ["experiments.id", "experiments.private"],
+            name="fk_scoresets_public_experiment",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+    )
+    # The generated column exists only for the foreign key, so the ORM never loads or writes it.
+    __mapper_args__ = {"exclude_properties": ["experiment_must_be_public"]}
 
     id: Mapped[int] = Column(Integer, primary_key=True)
 
@@ -103,7 +132,7 @@ class ScoreSet(Base):
     mapping_errors = Column(JSONB, nullable=True)
 
     experiment_id = Column(Integer, ForeignKey("experiments.id"), index=True, nullable=False)
-    experiment: Mapped["Experiment"] = relationship(back_populates="score_sets")
+    experiment: Mapped["Experiment"] = relationship(back_populates="score_sets", foreign_keys=[experiment_id])
 
     licence_id = Column(Integer, ForeignKey("licenses.id"), index=True, nullable=False)
     license: Mapped["License"] = relationship("License")

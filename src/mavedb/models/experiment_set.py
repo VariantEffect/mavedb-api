@@ -1,7 +1,7 @@
 from datetime import date
 from typing import TYPE_CHECKING, List
 
-from sqlalchemy import Boolean, Column, Date, ForeignKey, Integer, String
+from sqlalchemy import Boolean, CheckConstraint, Column, Date, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, relationship
 from sqlalchemy.schema import Table
@@ -36,6 +36,11 @@ experiment_sets_legacy_keywords_association_table = Table(
 
 class ExperimentSet(Base):
     __tablename__ = "experiment_sets"
+    __table_args__ = (
+        CheckConstraint("private = (published_date IS NULL)", name="ck_experiment_sets_private_until_published"),
+        # The target of fk_experiments_public_experiment_set.
+        UniqueConstraint("id", "private", name="uq_experiment_sets_id_private"),
+    )
 
     id = Column(Integer, primary_key=True)
 
@@ -50,7 +55,7 @@ class ExperimentSet(Base):
     # TODO(#980): Remove this obsolete column.
     num_experiments = Column(Integer, nullable=False, default=0)
     experiments: Mapped[List["Experiment"]] = relationship(
-        back_populates="experiment_set", cascade="all, delete-orphan"
+        back_populates="experiment_set", cascade="all, delete-orphan", foreign_keys="Experiment.experiment_set_id"
     )
 
     created_by_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=True)
