@@ -16,6 +16,7 @@ from mavedb.lib.hgnc.client import HGNCGeneInfo
 from mavedb.models.score_set import ScoreSet as ScoreSetDbModel
 from tests.helpers.constants import TEST_MINIMAL_SEQ_SCORESET, VALID_GENE
 from tests.helpers.util.experiment import create_experiment
+from tests.helpers.util.publication import mark_published
 from tests.helpers.util.score_set import create_multi_target_score_set, create_seq_score_set
 
 INVALID_GENE = "NOTAREAL"
@@ -39,7 +40,6 @@ def _make_score_set(
     *,
     symbol=VALID_GENE,
     title="Gene endpoint score set",
-    private=False,
     published=True,
     num_variants=7,
     target_name=None,
@@ -52,8 +52,8 @@ def _make_score_set(
     score_set = create_seq_score_set(client, experiment["urn"], payload)
 
     db_score_set = session.query(ScoreSetDbModel).filter(ScoreSetDbModel.urn == score_set["urn"]).one()
-    db_score_set.private = private
-    db_score_set.published_date = date(2024, 1, 1) if published else None
+    if published:
+        mark_published(session, db_score_set)
     db_score_set.num_variants = num_variants
     for target_gene in db_score_set.target_genes:
         target_gene.mapped_hgnc_name = symbol if mapped else None
@@ -67,8 +67,7 @@ def _make_multi_target_score_set(client, session, second_symbol="TP53"):
     experiment = create_experiment(client, {"title": "Multi-target experiment"})
     score_set = create_multi_target_score_set(client, experiment["urn"])
     db_score_set = session.query(ScoreSetDbModel).filter(ScoreSetDbModel.urn == score_set["urn"]).one()
-    db_score_set.private = False
-    db_score_set.published_date = date(2024, 1, 1)
+    mark_published(session, db_score_set)
     db_score_set.num_variants = 11
     db_score_set.target_genes[0].mapped_hgnc_name = VALID_GENE
     db_score_set.target_genes[1].mapped_hgnc_name = second_symbol
@@ -135,10 +134,9 @@ def test_get_gene_counts_unmapped_score_sets_named_for_the_gene(client, session,
         {"target_name": VALID_GENE, "symbol": "TP53"},
         {"target_name": VALID_GENE.lower(), "mapped": False},
         {"target_name": "BRCA1 RING domain", "mapped": False},
-        {"target_name": VALID_GENE, "mapped": False, "private": True},
         {"target_name": VALID_GENE, "mapped": False, "published": False},
     ],
-    ids=["mapped-to-another-gene", "name-differs-in-case", "name-not-exact", "private", "unpublished"],
+    ids=["mapped-to-another-gene", "name-differs-in-case", "name-not-exact", "unpublished"],
 )
 def test_get_gene_does_not_count_as_unmapped(client, session, setup_router_db, overrides):
     _make_score_set(client, session, **overrides)
@@ -202,24 +200,9 @@ def test_get_gene_invalid_symbol(client, setup_router_db):
     assert response.status_code == 404
 
 
-def test_get_gene_private_excluded(client, session, setup_router_db):
-    private_score_set_urn = _make_score_set(client, session, title="BRCA1 private score set", private=True)
-
-    with patch("mavedb.routers.genes.fetch_gene_info") as mock_fetch:
-        mock_fetch.return_value = _hgnc_gene_info()
-        response = client.get(f"/api/v1/genes/{VALID_GENE}")
-
-    assert response.status_code == 200
-    returned_urns = {score_set["urn"] for score_set in response.json()["scoreSets"]}
-    assert private_score_set_urn not in returned_urns
-    assert response.json()["total"] == 0
-    assert response.json()["totalScoredVariants"] == 0
-
-
-def test_get_gene_unpublished_excluded(client, session, setup_router_db):
-    unpublished_score_set_urn = _make_score_set(
-        client, session, title="BRCA1 unpublished score set", private=False, published=False
-    )
+def test_get_gene_unpublished_score_set_is_excluded(client, session, setup_router_db):
+    # A score set is private exactly while it's unpublished (#893), so one row covers both.
+    unpublished_score_set_urn = _make_score_set(client, session, title="BRCA1 unpublished score set", published=False)
 
     with patch("mavedb.routers.genes.fetch_gene_info") as mock_fetch:
         mock_fetch.return_value = _hgnc_gene_info()

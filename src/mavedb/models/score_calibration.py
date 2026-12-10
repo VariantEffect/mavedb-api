@@ -65,6 +65,8 @@ class ScoreCalibration(Base):
 
     __table_args__ = (
         CheckConstraint("replaces_id IS NULL OR replaces_id <> id", name="ck_score_calibrations_replaces_other"),
+        # A primary calibration is always public, so finding one never needs to see private rows (#893).
+        CheckConstraint('NOT ("primary" AND private)', name="ck_score_calibrations_primary_is_public"),
     )
 
     id: Mapped[int] = Column(Integer, primary_key=True)

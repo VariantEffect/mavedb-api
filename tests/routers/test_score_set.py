@@ -1978,6 +1978,26 @@ def test_publish_score_set(session, data_provider, client, setup_router_db, data
     assert all([variant.urn.startswith("urn:mavedb:") for variant in score_set_variants])
 
 
+def test_publish_score_set_with_private_parents_makes_all_three_public(
+    session, data_provider, client, setup_router_db, data_files
+):
+    experiment = create_experiment(client)
+    score_set = create_seq_score_set(client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+    unpublished = session.scalars(select(ScoreSetDbModel).where(ScoreSetDbModel.urn == score_set["urn"])).one()
+    assert unpublished.experiment.private and unpublished.experiment.experiment_set.private
+
+    with patch.object(arq.ArqRedis, "enqueue_job", return_value=None):
+        published_score_set = publish_score_set(client, score_set["urn"])
+
+    session.expire_all()
+    published = session.scalars(select(ScoreSetDbModel).where(ScoreSetDbModel.urn == published_score_set["urn"])).one()
+    # The parent keys are checked at the commit, so the three rows became public in one transaction (#893).
+    for record in (published, published.experiment, published.experiment.experiment_set):
+        assert record.private is False
+        assert record.published_date == date.today()
+
+
 def test_cannot_publish_an_already_published_score_set(session, data_provider, client, setup_router_db, data_files):
     """Publishing assigns a fresh URN unconditionally, so a second publish would rename a public record."""
     experiment = create_experiment(client)
@@ -2849,7 +2869,7 @@ def test_meta_analysis_single_experiment_set_conflicts_with_other_users_private_
         assert private_value not in response.text
 
     private_experiment_score_sets = session.scalars(
-        select(ScoreSetDbModel).join(ExperimentDbModel).where(ExperimentDbModel.urn == private_experiment_urn)
+        select(ScoreSetDbModel).join(ScoreSetDbModel.experiment).where(ExperimentDbModel.urn == private_experiment_urn)
     ).all()
     assert [ss.urn for ss in private_experiment_score_sets] == [private_meta_score_set["urn"]]
 
