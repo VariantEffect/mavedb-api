@@ -9,9 +9,11 @@ from sqlalchemy import (
     Date,
     ForeignKey,
     ForeignKeyConstraint,
+    Index,
     Integer,
     String,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.event import listens_for
@@ -76,6 +78,14 @@ class Experiment(Base):
             deferrable=True,
             initially="DEFERRED",
         ),
+        # An experiment set holds at most one meta-analysis experiment (generate_experiment_urn gives it -0). The
+        # index holds that across experiments the caller can't see (#879).
+        Index(
+            "ix_experiments_meta_analysis_experiment_set_id",
+            "experiment_set_id",
+            unique=True,
+            postgresql_where=text("is_meta_analysis"),
+        ),
     )
     # The generated column exists only for the foreign key, so the ORM never loads or writes it.
     __mapper_args__ = {"exclude_properties": ["experiment_set_must_be_public"]}
@@ -91,6 +101,7 @@ class Experiment(Base):
     external_links = Column(JSONB, nullable=False, default={})
 
     private = Column(Boolean, nullable=False, default=True)
+    is_meta_analysis = Column(Boolean, nullable=False, default=False, server_default="false")
     approved = Column(Boolean, nullable=False, default=False)
     published_date = Column(Date, nullable=True)
     processing_state = Column(String, nullable=True)
