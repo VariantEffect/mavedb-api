@@ -24,7 +24,7 @@ os.environ.setdefault("CLINGEN_CACHE_BACKEND", "memory")
 
 from mavedb.db.bootstrap import bootstrap_cluster, bootstrap_database
 from mavedb.db.errors import translate_database_errors
-from mavedb.db.rls import API_ROLE, MIGRATE_ROLE, OWNER_ROLE, WORKER_ROLE
+from mavedb.db.rls import API_ROLE, MIGRATE_ROLE, OWNER_ROLE, RELATIONS, WORKER_ROLE, ApiAccess
 from mavedb.lib.logging.context import set_strict_collisions
 from mavedb.models import *  # noqa: F403
 from mavedb.models.experiment import Experiment
@@ -80,6 +80,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 SEEDED_TABLES = ("controlled_keywords", "licenses", "mondo_terms", "roles")
 """Tables the baseline migration fills with vocabulary, emptied in the test template."""
+
+_enable_rls = os.environ.get("MAVEDB_TEST_ENABLE_RLS", "")
+if _enable_rls not in ("", "1"):
+    raise ValueError(f"MAVEDB_TEST_ENABLE_RLS must be 1 or unset, not {_enable_rls!r}")
+ENABLE_RLS = _enable_rls == "1"
+"""Build the test template with row-level security enabled on every guarded table (#992)."""
 
 
 def _bootstrap_cluster(engine):
@@ -157,7 +163,23 @@ def _load_schema(host, port, user, dbname, password):
     )
     with engine.begin() as conn:
         conn.execute(text(f"TRUNCATE {', '.join(SEEDED_TABLES)} RESTART IDENTITY CASCADE"))
+        if ENABLE_RLS:
+            _enable_row_level_security(conn)
     engine.dispose()
+
+
+def _enable_row_level_security(conn) -> None:
+    """Enable row-level security on every guarded table, as #878 will in production (#992)."""
+    guarded = [name for name, relation in RELATIONS.items() if relation.api is ApiAccess.GUARDED]
+    tables = conn.execute(
+        text(
+            "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND c.relname = ANY(:names)"
+        ),
+        {"names": guarded},
+    ).scalars()
+    for table in tables:
+        conn.execute(text(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
 
 
 # With MAVEDB_TEST_DB_PORT set (bin/t sets it when bin/test-db is running), tests use that tmpfs-backed
