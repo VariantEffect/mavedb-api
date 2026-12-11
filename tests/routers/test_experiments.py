@@ -1125,6 +1125,20 @@ def test_admin_can_update_other_users_private_experiment(owner_client, admin_cli
     assert (test_field, response_data[test_field]) == (test_field, test_value)
 
 
+def test_update_experiment_score_set_contributor_not_on_experiment_is_refused(owner_client, make_contributor):
+    # Seeing a score set lets its contributor see the experiment (#564), but never edit it.
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    contributor_client = make_contributor(score_set["urn"], ScoreSetDbModel)
+
+    experiment_post_payload = experiment.copy()
+    experiment_post_payload.update({"title": "Edited Title", "urn": experiment["urn"]})
+    response = contributor_client.put(f"/api/v1/experiments/{experiment['urn']}", json=experiment_post_payload)
+
+    assert response.status_code == 404
+    assert owner_client.get(f"/api/v1/experiments/{experiment['urn']}").json()["title"] == experiment["title"]
+
+
 def test_can_add_two_contributors(session, client, setup_router_db):
     experiment = create_experiment(client)
     change_ownership(session, experiment["urn"], ExperimentDbModel)
