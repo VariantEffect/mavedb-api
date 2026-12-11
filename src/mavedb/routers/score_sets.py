@@ -1434,7 +1434,7 @@ def get_score_set_counts_csv(
     score_set = db.query(ScoreSet).filter(ScoreSet.urn == urn).first()
     if not score_set:
         logger.info(msg="Could not fetch the requested counts; No such score set exist.", extra=logging_context())
-        raise HTTPException(status_code=404, detail=f"score set with URN {urn} not found")
+        raise HTTPException(status_code=404, detail=f"score set with URN '{urn}' not found")
 
     assert_permission(user_data, score_set, Action.READ)
 
@@ -1702,7 +1702,7 @@ def get_score_set_annotated_variants(
             msg="Could not fetch the requested pathogenicity evidence lines; No such score set exists.",
             extra=logging_context(),
         )
-        raise HTTPException(status_code=404, detail=f"score set with URN {urn} not found")
+        raise HTTPException(status_code=404, detail=f"score set with URN '{urn}' not found")
 
     assert_permission(user_data, score_set, Action.READ)
 
@@ -1825,7 +1825,7 @@ def get_score_set_annotated_variants_functional_statement(
             msg="Could not fetch the requested functional impact statements; No such score set exists.",
             extra=logging_context(),
         )
-        raise HTTPException(status_code=404, detail=f"score set with URN {urn} not found")
+        raise HTTPException(status_code=404, detail=f"score set with URN '{urn}' not found")
 
     assert_permission(user_data, score_set, Action.READ)
 
@@ -1950,7 +1950,7 @@ def get_score_set_annotated_variants_functional_study_result(
             msg="Could not fetch the requested functional study results; No such score set exists.",
             extra=logging_context(),
         )
-        raise HTTPException(status_code=404, detail=f"score set with URN {urn} not found")
+        raise HTTPException(status_code=404, detail=f"score set with URN '{urn}' not found")
 
     assert_permission(user_data, score_set, Action.READ)
 

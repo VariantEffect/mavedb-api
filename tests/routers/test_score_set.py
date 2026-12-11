@@ -5496,7 +5496,7 @@ def test_cannot_get_annotated_variants_for_nonexistent_score_set(client, setup_r
     response_data = response.json()
 
     assert response.status_code == 404
-    assert f"score set with URN {score_set['urn'] + 'xxx'} not found" in response_data["detail"]
+    assert f"score set with URN '{score_set['urn'] + 'xxx'}' not found" in response_data["detail"]
 
 
 @pytest.mark.parametrize("annotation_type", ["pathogenicity-statement", "functional-statement", "study-result"])

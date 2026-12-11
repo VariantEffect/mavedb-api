@@ -509,7 +509,7 @@ def test_cannot_get_score_calibration_when_not_exists(client, setup_router_db):
 
     assert response.status_code == 404
     error = response.json()
-    assert "The requested score calibration does not exist" in error["detail"]
+    assert f"score calibration with URN '{VALID_CALIBRATION_URN}' not found" in error["detail"]
 
 
 @pytest.mark.parametrize(
@@ -2524,7 +2524,7 @@ def test_cannot_update_score_calibration_when_calibration_not_exists(
 
     assert response.status_code == 404
     error = response.json()
-    assert "The requested score calibration does not exist" in error["detail"]
+    assert "score calibration with URN 'urn:ngs:score-calibration:nonexistent' not found" in error["detail"]
 
 
 @pytest.mark.parametrize(
@@ -3476,7 +3476,7 @@ def test_cannot_delete_score_calibration_when_not_exists(client, setup_router_db
 
     assert response.status_code == 404
     error = response.json()
-    assert "The requested score calibration does not exist" in error["detail"]
+    assert "score calibration with URN 'urn:ngs:score-calibration:nonexistent' not found" in error["detail"]
 
 
 @pytest.mark.parametrize(
@@ -3854,7 +3854,7 @@ def test_cannot_promote_score_calibration_when_not_exists(client, setup_router_d
 
     assert response.status_code == 404
     error = response.json()
-    assert "The requested score calibration does not exist" in error["detail"]
+    assert "score calibration with URN 'urn:ngs:score-calibration:nonexistent' not found" in error["detail"]
 
 
 @pytest.mark.parametrize(
@@ -4302,7 +4302,7 @@ def test_cannot_demote_score_calibration_when_not_exists(client, setup_router_db
 
     assert response.status_code == 404
     error = response.json()
-    assert "The requested score calibration does not exist" in error["detail"]
+    assert "score calibration with URN 'urn:ngs:score-calibration:nonexistent' not found" in error["detail"]
 
 
 @pytest.mark.parametrize(
@@ -4566,7 +4566,7 @@ def test_cannot_publish_score_calibration_when_not_exists(
 
     assert response.status_code == 404
     error = response.json()
-    assert "The requested score calibration does not exist" in error["detail"]
+    assert "score calibration with URN 'urn:ngs:score-calibration:nonexistent' not found" in error["detail"]
 
 
 @pytest.mark.parametrize(
