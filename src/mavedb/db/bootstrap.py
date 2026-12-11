@@ -209,6 +209,11 @@ def bootstrap_cluster(conn: Connection) -> None:
         _execute(conn, f"ALTER ROLE {MIGRATE_ROLE} SET role = {OWNER_ROLE}")
     if _role_setting(conn, WORKER_ROLE, "lock_timeout") != WORKER_LOCK_TIMEOUT:
         _execute(conn, f"ALTER ROLE {WORKER_ROLE} SET lock_timeout = '{WORKER_LOCK_TIMEOUT}'")
+    # The policies inflate the api's plan cost estimates past the JIT thresholds, so a search spent seconds
+    # compiling a plan that runs in milliseconds (#992). JIT is already off in production, so this setting
+    # is included to ensure JIT remains off for the api role in other bootstrapped environments
+    if _role_setting(conn, API_ROLE, "jit") != "off":
+        _execute(conn, f"ALTER ROLE {API_ROLE} SET jit = off")
 
     problems = role_problems(conn)
     if problems:

@@ -583,6 +583,21 @@ class TestRoles:
             assert conn.execute(text("SHOW lock_timeout")).scalar_one() == "1min"
             assert conn.execute(text("SHOW statement_timeout")).scalar_one() == "0"
 
+    def test_api_jit_is_off_from_its_role(self, login_as):
+        with login_as(API_ROLE).connect() as conn:
+            assert conn.execute(text("SHOW jit")).scalar_one() == "off"
+
+    def test_only_the_api_role_sets_jit(self, session):
+        roles = session.execute(
+            text(
+                "SELECT r.rolname FROM pg_db_role_setting s JOIN pg_roles r ON r.oid = s.setrole "
+                "WHERE r.rolname = ANY(:roles) AND EXISTS (SELECT FROM unnest(s.setconfig) c WHERE c LIKE 'jit=%')"
+            ),
+            {"roles": [OWNER_ROLE, MIGRATE_ROLE, WORKER_ROLE, API_ROLE]},
+        ).scalars()
+
+        assert list(roles) == [API_ROLE]
+
     def test_table_created_by_migrate_is_owned_by_owner_and_closed_until_listed(self, login_as):
         with login_as(MIGRATE_ROLE).begin() as conn:
             conn.execute(text("CREATE TABLE widgets (id serial PRIMARY KEY, name text)"))
