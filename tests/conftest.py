@@ -22,6 +22,7 @@ from sqlalchemy.pool import NullPool
 # This ensures ClinGen API caching uses in-memory cache instead of Redis during tests
 os.environ.setdefault("CLINGEN_CACHE_BACKEND", "memory")
 
+from mavedb.db import rls_checks
 from mavedb.db.bootstrap import bootstrap_cluster, bootstrap_database
 from mavedb.db.errors import translate_database_errors
 from mavedb.db.rls import API_ROLE, MIGRATE_ROLE, OWNER_ROLE, RELATIONS, WORKER_ROLE, ApiAccess
@@ -161,6 +162,7 @@ def _load_schema(host, port, user, dbname, password):
         conn.execute(text(f"TRUNCATE {', '.join(SEEDED_TABLES)} RESTART IDENTITY CASCADE"))
         if ENABLE_RLS:
             _enable_row_level_security(conn)
+
     engine.dispose()
 
 
@@ -211,6 +213,16 @@ def pytest_runtest_setup(item):
             pytest_socket.enable_socket()
         except ImportError:
             pass
+
+
+@pytest.fixture(autouse=True)
+def rls_rollout_complete(request, monkeypatch):
+    """With RLS enabled on every guarded table, check against the empty list the rollout (#878) ends with.
+
+    Not for a database replayed from the migrations, which enable nothing yet.
+    """
+    if ENABLE_RLS and "replayed_database" not in request.fixturenames:
+        monkeypatch.setattr(rls_checks, "NOT_YET_ENABLED", frozenset())
 
 
 @pytest.fixture(autouse=True, scope="session")
