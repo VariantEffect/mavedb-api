@@ -7,47 +7,71 @@ arq = pytest.importorskip("arq")
 cdot = pytest.importorskip("cdot")
 fastapi = pytest.importorskip("fastapi")
 
+from unittest.mock import patch
+
 from mavedb.models.publication_identifier import PublicationIdentifier
-from tests.helpers.constants import TEST_PUBMED_PUBLICATION
+from tests.helpers.constants import TEST_BIORXIV_IDENTIFIER, TEST_PUBMED_IDENTIFIER, TEST_PUBMED_PUBLICATION
+from tests.helpers.util.experiment import create_experiment
+from tests.helpers.util.score_set import create_seq_score_set, publish_score_set
+from tests.helpers.util.variant import mock_worker_variant_insertion
 
 # TODO(#497): Expand test coverage for publication identifier routes.
 
+# A publication shows only through a record that cites it, and MaveDB fetches it the first time it's cited.
+CITES_TEST_PUBMED_PUBLICATION = pytest.mark.parametrize(
+    "mock_publication_fetch", [{"dbName": "PubMed", "identifier": TEST_PUBMED_IDENTIFIER}], indirect=True
+)
 
-def test_show_publication_identifiers_multiple_exist(client, setup_router_db, session):
+
+def _publish_citing(client, session, data_provider, tmp_path, publications):
+    """Publish a score set that cites ``publications``.
+
+    These routes don't sign the caller in, so they show only publications that public records cite.
+    """
+    # TODO(#1030): A scenario template replaces the direct variant write in mock_worker_variant_insertion.
+    scores_csv = tmp_path / "scores.csv"
+    scores_csv.write_text("hgvs_nt,hgvs_pro,score\nc.1A>T,p.Thr1Ser,0.3\nc.2C>T,p.Thr1Met,1.0\n")
+    experiment = create_experiment(client)
+    score_set = create_seq_score_set(client, experiment["urn"], {"secondaryPublicationIdentifiers": publications})
+    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, scores_csv)
+    with patch.object(arq.ArqRedis, "enqueue_job", return_value=None):
+        publish_score_set(client, score_set["urn"])
+
+
+@pytest.mark.parametrize(
+    "mock_publication_fetch",
+    [
+        [
+            {"dbName": "PubMed", "identifier": TEST_PUBMED_IDENTIFIER},
+            {"dbName": "bioRxiv", "identifier": TEST_BIORXIV_IDENTIFIER},
+        ]
+    ],
+    indirect=True,
+)
+def test_show_publication_identifiers_multiple_exist(
+    client, session, data_provider, tmp_path, setup_router_db, mock_publication_fetch
+):
     """
     Test the endpoint for listing publication identifiers when multiple exist.
     """
-    new_journal_name = "New Journal"
-
-    # Create a second publication from the first one's metadata (skip PK/dates)
-    existing_item = session.scalars(select(PublicationIdentifier)).first()
-    duplicate_item = PublicationIdentifier(
-        identifier=f"{existing_item.identifier}0",
-        db_name=existing_item.db_name,
-        db_version=existing_item.db_version,
-        title=existing_item.title,
-        abstract=existing_item.abstract,
-        authors=existing_item.authors,
-        doi=existing_item.doi,
-        publication_year=existing_item.publication_year,
-        publication_journal=new_journal_name,  # override for clarity in assertions
-        url=existing_item.url,
-        reference_html=existing_item.reference_html,
-    )
-    session.add(duplicate_item)
-    session.commit()
+    _publish_citing(client, session, data_provider, tmp_path, mock_publication_fetch)
 
     response = client.get("/api/v1/publication-identifiers/journals")
 
     # Assert the response
     assert response.status_code == 200
-    assert response.json() == sorted([TEST_PUBMED_PUBLICATION["publication_journal"], new_journal_name])
+    # PubMed's record names its journal; a bioRxiv preprint's journal is "Preprint".
+    assert response.json() == sorted([TEST_PUBMED_PUBLICATION["publication_journal"], "Preprint"])
 
 
-def test_show_publication_journals_one_exists(client, setup_router_db):
+@CITES_TEST_PUBMED_PUBLICATION
+def test_show_publication_journals_one_exists(
+    client, session, data_provider, tmp_path, setup_router_db, mock_publication_fetch
+):
     """
     Test the endpoint for listing publication journals when one exists.
     """
+    _publish_citing(client, session, data_provider, tmp_path, [mock_publication_fetch])
 
     # Call the API endpoint
     response = client.get("/api/v1/publication-identifiers/journals")
@@ -57,11 +81,13 @@ def test_show_publication_journals_one_exists(client, setup_router_db):
     assert response.json() == [TEST_PUBMED_PUBLICATION["publication_journal"]]
 
 
-def test_show_publication_journals_none_type_journal(client, setup_router_db, session):
+@CITES_TEST_PUBMED_PUBLICATION
+def test_show_publication_journals_none_type_journal(client, setup_router_db, session, mock_publication_fetch):
     """
     Test the endpoint for listing publication journals when one is of type None.
     """
-    item = session.scalars(select(PublicationIdentifier)).first()
+    create_experiment(client, {"secondaryPublicationIdentifiers": [mock_publication_fetch]})
+    item = session.scalars(select(PublicationIdentifier)).one()
     item.publication_journal = None
     session.add(item)
     session.commit()
@@ -95,7 +121,12 @@ def test_search_publications_by_identifier_and_db_other_database_not_found(clien
     assert response.status_code == 404
 
 
-def test_search_publications_by_identifier_and_db_matching_database_found(client, setup_router_db):
+@CITES_TEST_PUBMED_PUBLICATION
+def test_search_publications_by_identifier_and_db_matching_database_found(
+    client, session, data_provider, tmp_path, setup_router_db, mock_publication_fetch
+):
+    _publish_citing(client, session, data_provider, tmp_path, [mock_publication_fetch])
+
     response = client.get(f"/api/v1/publication-identifiers/search/PubMed/{TEST_PUBMED_PUBLICATION['identifier']}")
 
     assert response.status_code == 200

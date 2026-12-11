@@ -23,6 +23,7 @@ from httpx import Response
 
 from mavedb.routers.shared import ROUTER_BASE_PREFIX
 from tests.helpers.authentication import AuthenticatingClient
+from tests.helpers.rls import ENABLE_RLS
 from tests.routers.permissions.canary import ADMIN, ANONYMOUS, PERSONAS, Canary, Marker
 from tests.routers.permissions.route_registry import READS, Call
 
@@ -40,13 +41,14 @@ KNOWN_LEAKS: dict[str, str] = {
     "POST /api/v1/publication-identifiers/search": _UNCITED_PUBLICATION,
     "POST /api/v1/publication-identifiers/search/identifier": _UNCITED_PUBLICATION,
 }
-"""Routes that leak on today's code, with the issue that closes each. Strict, so a fix fails the test until its
-entry is removed."""
+"""Routes that leak with RLS off, with the issue that closes each. Strict, so a fix fails the test until its entry is
+removed. With RLS enabled on every guarded table (#992), they must not leak."""
 
 
 def _route_params():
     for route in sorted(READS):
-        marks = [pytest.mark.xfail(strict=True, reason=KNOWN_LEAKS[route])] if route in KNOWN_LEAKS else []
+        leaks = route in KNOWN_LEAKS and not ENABLE_RLS
+        marks = [pytest.mark.xfail(strict=True, reason=KNOWN_LEAKS[route])] if leaks else []
         yield pytest.param(route, id=route.replace(ROUTER_BASE_PREFIX, ""), marks=marks)
 
 

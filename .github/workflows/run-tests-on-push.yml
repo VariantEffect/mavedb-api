@@ -125,6 +125,26 @@ jobs:
       if: github.event_name == 'push'
       run: bin/t tests/ -n logical
 
+  # The PR set with row-level security enabled on every guarded table, as production will run after #878 (#992).
+  run-tests-rls-enabled:
+    runs-on: ubuntu-latest
+    name: Pytest with row-level security enabled-- Python 3.11
+    env:
+      MAVEDB_TEST_ENABLE_RLS: "1"
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+        cache: 'pip'
+    - run: sudo apt-get update
+    - run: sudo apt-get install -y tabix
+    - run: pip install --upgrade pip
+    - run: pip install poetry
+    - run: poetry install --with dev --extras server
+    - run: bin/test-db up
+    - run: bin/t tests/ -n logical -m "not network and not slow"
+
   run-tests-3_11:
     runs-on: ubuntu-latest
     name: Pytest on Optional Dependencies-- Python 3.11

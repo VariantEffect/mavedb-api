@@ -21,7 +21,7 @@ from mavedb.lib.types.authentication import UserData
 from mavedb.models.publication_identifier import PublicationIdentifier
 from mavedb.models.score_set import ScoreSet
 from mavedb.models.user import User
-from tests.helpers.constants import TEST_BIORXIV_IDENTIFIER, TEST_PUBMED_IDENTIFIER, TEST_USER
+from tests.helpers.constants import TEST_BIORXIV_IDENTIFIER, TEST_PUBMED_IDENTIFIER, TEST_PUBMED_PUBLICATION, TEST_USER
 from tests.helpers.util.experiment import create_experiment
 from tests.helpers.util.score_set import create_seq_score_set
 from tests.helpers.util.user import change_ownership
@@ -41,25 +41,37 @@ ENFORCING = (
 
 @pytest.fixture
 def enforcing(session, setup_router_db):
-    """Return a context manager that turns RLS on for ``ENFORCING`` while it's open.
+    """Return a context manager that sets RLS on ``ENFORCING`` while it's open, and restores what it found.
 
-    Requests run as the api's login with the caller's principal either way; outside it they see every row.
+    Requests run as the api's login with the caller's principal either way. Pass ``False`` for the state without
+    the policy, which the suite's RLS-enabled run (#992) doesn't otherwise have.
     """
 
-    def set_rls(state: str) -> None:
-        for table in ENFORCING:
-            session.execute(text(f"ALTER TABLE {table} {state} ROW LEVEL SECURITY"))
+    def rls_state() -> dict[str, bool]:
+        return dict(
+            session.execute(
+                text(
+                    "SELECT relname, relrowsecurity FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relname = ANY(:tables)"
+                ),
+                {"tables": list(ENFORCING)},
+            ).all()
+        )
+
+    def set_rls(state: dict[str, bool]) -> None:
+        for table, enabled in state.items():
+            session.execute(text(f"ALTER TABLE {table} {'ENABLE' if enabled else 'DISABLE'} ROW LEVEL SECURITY"))
         session.commit()
 
     @contextmanager
-    def rls_on():
-        set_rls("ENABLE")
+    def rls(on: bool = True):
+        found = rls_state()
+        set_rls(dict.fromkeys(ENFORCING, on))
         try:
             yield
         finally:
-            set_rls("DISABLE")
+            set_rls(found)
 
-    return rls_on
+    return rls
 
 
 @pytest.fixture
@@ -168,11 +180,11 @@ def test_search_external_publication_hidden_matches_publication_not_in_mavedb(
         assert response.status_code == 200
         return response.json()
 
-    # The stored row is cited by nothing, so the policy hides it. Without the policy, its stored metadata shows.
-    (stored,) = publication_rows(session, "PubMed", TEST_PUBMED_IDENTIFIER)
-    stored.title = "Stored, not fetched"
+    # A stored row cited by nothing, so the policy hides it. Without the policy, its stored metadata shows.
+    session.add(PublicationIdentifier(**{**TEST_PUBMED_PUBLICATION, "title": "Stored, not fetched"}))
     session.commit()
-    visible = search()
+    with enforcing(False):
+        visible = search()
     with enforcing():
         hidden = search()
     session.execute(PublicationIdentifier.__table__.delete())

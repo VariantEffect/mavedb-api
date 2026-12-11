@@ -51,6 +51,10 @@ def _enable(session, table: str) -> None:
     session.execute(text(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
 
 
+def _disable(session, table: str) -> None:
+    session.execute(text(f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"))
+
+
 @pytest.fixture
 def enabled(session, monkeypatch):
     """Return a function that enables RLS on a table and takes it off the not-yet-enabled list, as #825 will."""
@@ -106,16 +110,19 @@ class TestTableProblems:
         assert _naming(table_problems(session.connection()), "widgets")
 
     def test_table_problems_guarded_table_neither_enabled_nor_listed_is_reported(self, session, monkeypatch):
-        monkeypatch.setattr(rls_checks, "NOT_YET_ENABLED", NOT_YET_ENABLED - {"scoresets"})
+        # The template may have it enabled (MAVEDB_TEST_ENABLE_RLS), so set both halves of the state.
+        _disable(session, "scoresets")
+        monkeypatch.setattr(rls_checks, "NOT_YET_ENABLED", rls_checks.NOT_YET_ENABLED - {"scoresets"})
 
         assert _naming(table_problems(session.connection()), "scoresets")
 
     def test_table_problems_enabled_table_is_reported_until_it_leaves_the_list(self, session, monkeypatch):
         _enable(session, "scoresets")
+        monkeypatch.setattr(rls_checks, "NOT_YET_ENABLED", rls_checks.NOT_YET_ENABLED | {"scoresets"})
 
         assert _naming(table_problems(session.connection()), "scoresets")
 
-        monkeypatch.setattr(rls_checks, "NOT_YET_ENABLED", NOT_YET_ENABLED - {"scoresets"})
+        monkeypatch.setattr(rls_checks, "NOT_YET_ENABLED", rls_checks.NOT_YET_ENABLED - {"scoresets"})
 
         assert table_problems(session.connection()) == []
 

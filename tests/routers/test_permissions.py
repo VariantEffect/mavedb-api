@@ -12,7 +12,7 @@ from mavedb.lib.permissions import Action
 from mavedb.models.experiment import Experiment as ExperimentDbModel
 from mavedb.models.experiment_set import ExperimentSet as ExperimentSetDbModel
 from mavedb.models.score_set import ScoreSet as ScoreSetDbModel
-from tests.helpers.constants import TEST_MINIMAL_CALIBRATION
+from tests.helpers.constants import TEST_MINIMAL_CALIBRATION, TEST_PUBMED_IDENTIFIER
 from tests.helpers.util.common import deepcamelize
 from tests.helpers.util.experiment import create_experiment
 from tests.helpers.util.score_calibration import create_test_score_calibration_in_score_set_via_client
@@ -319,8 +319,14 @@ def test_cannot_get_permission_with_non_existing_score_set(owner_client):
 # score calibrations
 # non-exhaustive; tests/lib/permissions covers the rules directly
 
+# TEST_MINIMAL_CALIBRATION cites this publication, which MaveDB fetches the first time it's cited.
+CITES_TEST_PUBMED_PUBLICATION = pytest.mark.parametrize(
+    "mock_publication_fetch", [{"dbName": "PubMed", "identifier": TEST_PUBMED_IDENTIFIER}], indirect=True
+)
 
-def test_get_true_permission_from_own_score_calibration_update_check(owner_client):
+
+@CITES_TEST_PUBMED_PUBLICATION
+def test_get_true_permission_from_own_score_calibration_update_check(owner_client, mock_publication_fetch):
     experiment = create_experiment(owner_client)
     score_set = create_seq_score_set(owner_client, experiment["urn"])
     score_calibration = create_test_score_calibration_in_score_set_via_client(
@@ -334,7 +340,8 @@ def test_get_true_permission_from_own_score_calibration_update_check(owner_clien
     assert response.json()
 
 
-def test_get_true_permission_from_own_score_calibration_delete_check(owner_client):
+@CITES_TEST_PUBMED_PUBLICATION
+def test_get_true_permission_from_own_score_calibration_delete_check(owner_client, mock_publication_fetch):
     experiment = create_experiment(owner_client)
     score_set = create_seq_score_set(owner_client, experiment["urn"])
     score_calibration = create_test_score_calibration_in_score_set_via_client(
@@ -348,8 +355,9 @@ def test_get_true_permission_from_own_score_calibration_delete_check(owner_clien
     assert response.json()
 
 
+@CITES_TEST_PUBMED_PUBLICATION
 def test_contributor_gets_true_permission_from_others_investigator_provided_score_calibration_update_check(
-    owner_client, make_contributor
+    owner_client, make_contributor, mock_publication_fetch
 ):
     experiment = create_experiment(owner_client)
     score_set = create_seq_score_set(owner_client, experiment["urn"])
@@ -366,8 +374,9 @@ def test_contributor_gets_true_permission_from_others_investigator_provided_scor
     assert response.json()
 
 
+@CITES_TEST_PUBMED_PUBLICATION
 def test_contributor_gets_false_permission_from_others_investigator_provided_score_calibration_delete_check(
-    owner_client, make_contributor
+    owner_client, make_contributor, mock_publication_fetch
 ):
     experiment = create_experiment(owner_client)
     score_set = create_seq_score_set(owner_client, experiment["urn"])
@@ -384,8 +393,9 @@ def test_contributor_gets_false_permission_from_others_investigator_provided_sco
     assert not response.json()
 
 
+@CITES_TEST_PUBMED_PUBLICATION
 def test_get_true_permission_as_score_set_owner_on_others_investigator_provided_score_calibration_update_check(
-    owner_client, make_contributor
+    owner_client, make_contributor, mock_publication_fetch
 ):
     experiment = create_experiment(owner_client)
     score_set = create_seq_score_set(owner_client, experiment["urn"])
@@ -403,8 +413,9 @@ def test_get_true_permission_as_score_set_owner_on_others_investigator_provided_
     assert response.json()
 
 
+@CITES_TEST_PUBMED_PUBLICATION
 def test_get_not_found_as_score_set_owner_on_others_community_score_calibration_update_check(
-    owner_client, admin_client
+    owner_client, admin_client, mock_publication_fetch
 ):
     experiment = create_experiment(owner_client)
     score_set = create_seq_score_set(owner_client, experiment["urn"])
@@ -421,8 +432,9 @@ def test_get_not_found_as_score_set_owner_on_others_community_score_calibration_
     assert response.status_code == 404
 
 
+@CITES_TEST_PUBMED_PUBLICATION
 def test_get_false_permission_as_score_set_owner_on_others_investigator_provided_score_calibration_delete_check(
-    owner_client, make_contributor
+    owner_client, make_contributor, mock_publication_fetch
 ):
     experiment = create_experiment(owner_client)
     score_set = create_seq_score_set(owner_client, experiment["urn"])

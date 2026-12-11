@@ -22,9 +22,10 @@ from sqlalchemy.pool import NullPool
 # This ensures ClinGen API caching uses in-memory cache instead of Redis during tests
 os.environ.setdefault("CLINGEN_CACHE_BACKEND", "memory")
 
+from mavedb.db import rls_checks
 from mavedb.db.bootstrap import bootstrap_cluster, bootstrap_database
 from mavedb.db.errors import translate_database_errors
-from mavedb.db.rls import API_ROLE, MIGRATE_ROLE, OWNER_ROLE, WORKER_ROLE
+from mavedb.db.rls import API_ROLE, MIGRATE_ROLE, OWNER_ROLE, RELATIONS, WORKER_ROLE, ApiAccess
 from mavedb.lib.logging.context import set_strict_collisions
 from mavedb.models import *  # noqa: F403
 from mavedb.models.experiment import Experiment
@@ -54,6 +55,8 @@ from tests.helpers.constants import (
     VALID_SCORE_SET_URN,
     VALID_VARIANT_URN,
 )
+from tests.helpers.rls import ENABLE_RLS
+from tests.helpers.util.publication import fake_publication_fetch
 
 sys.path.append(".")
 
@@ -157,7 +160,24 @@ def _load_schema(host, port, user, dbname, password):
     )
     with engine.begin() as conn:
         conn.execute(text(f"TRUNCATE {', '.join(SEEDED_TABLES)} RESTART IDENTITY CASCADE"))
+        if ENABLE_RLS:
+            _enable_row_level_security(conn)
+
     engine.dispose()
+
+
+def _enable_row_level_security(conn) -> None:
+    """Enable row-level security on every guarded table, as #878 will in production (#992)."""
+    guarded = [name for name, relation in RELATIONS.items() if relation.api is ApiAccess.GUARDED]
+    tables = conn.execute(
+        text(
+            "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND c.relname = ANY(:names)"
+        ),
+        {"names": guarded},
+    ).scalars()
+    for table in tables:
+        conn.execute(text(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
 
 
 # With MAVEDB_TEST_DB_PORT set (bin/t sets it when bin/test-db is running), tests use that tmpfs-backed
@@ -193,6 +213,16 @@ def pytest_runtest_setup(item):
             pytest_socket.enable_socket()
         except ImportError:
             pass
+
+
+@pytest.fixture(autouse=True)
+def rls_rollout_complete(request, monkeypatch):
+    """With RLS enabled on every guarded table, check against the empty list the rollout (#878) ends with.
+
+    Not for a database replayed from the migrations, which enable nothing yet.
+    """
+    if ENABLE_RLS and "replayed_database" not in request.fixturenames:
+        monkeypatch.setattr(rls_checks, "NOT_YET_ENABLED", frozenset())
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -465,122 +495,9 @@ def mock_publication_fetch(request, requests_mock):
     else:
         publications_to_mock = [raw_param]
 
-    mocked_publications = []
-
-    for publication_to_mock in publications_to_mock:
-        if publication_to_mock["dbName"] == "PubMed":
-            # minimal xml to pass validation
-            requests_mock.post(
-                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
-                text=f"""<?xml version="1.0"?>
-                <PubmedArticleSet>
-                <PubmedArticle>
-                    <MedlineCitation>
-                    <PMID Version="1">{publication_to_mock["identifier"]}</PMID>
-                    <Article>
-                        <Journal>
-                        <Title>test</Title>
-                        <JournalIssue>
-                            <PubDate>
-                            <Year>1999</Year>
-                            </PubDate>
-                        </JournalIssue>
-                        </Journal>
-                        <Abstract>
-                        <AbstractText>test</AbstractText>
-                        </Abstract>
-                    </Article>
-                    </MedlineCitation>
-                    <PubmedData>
-                    <ArticleIdList>
-                        <ArticleId IdType="doi">test</ArticleId>
-                    </ArticleIdList>
-                    </PubmedData>
-                </PubmedArticle>
-                </PubmedArticleSet>
-            """,
-            )
-
-            # Since 6 digit PubMed identifiers may also be valid bioRxiv identifiers, the code checks that this isn't also a valid bioxriv ID. We return nothing.
-            requests_mock.get(
-                f"https://api.biorxiv.org/details/medrxiv/10.1101/{publication_to_mock['identifier']}/na/json",
-                json={"collection": []},
-            )
-
-        elif publication_to_mock["dbName"] == "bioRxiv":
-            requests_mock.get(
-                f"https://api.biorxiv.org/details/biorxiv/10.1101/{publication_to_mock['identifier']}/na/json",
-                json={
-                    "collection": [
-                        {
-                            "title": "test biorxiv",
-                            "doi": "test:test:test",
-                            "category": "test3",
-                            "authors": "",
-                            "author_corresponding": "test6",
-                            "author_corresponding_institution": "test7",
-                            "date": "1999-12-31",
-                            "version": "test8",
-                            "type": "test9",
-                            "license": "test10",
-                            "jatsxml": "test11",
-                            "abstract": "test abstract",
-                            "published": "Preprint",
-                            "server": "test14",
-                        }
-                    ]
-                },
-            )
-        elif publication_to_mock["dbName"] == "medRxiv":
-            requests_mock.get(
-                f"https://api.biorxiv.org/details/medrxiv/10.1101/{publication_to_mock['identifier']}/na/json",
-                json={
-                    "collection": [
-                        {
-                            "title": "test1",
-                            "doi": "test2",
-                            "category": "test3",
-                            "authors": "test4; test5",
-                            "author_corresponding": "test6",
-                            "author_corresponding_institution": "test7",
-                            "date": "1999-12-31",
-                            "version": "test8",
-                            "type": "test9",
-                            "license": "test10",
-                            "jatsxml": "test11",
-                            "abstract": "test12",
-                            "published": "test13",
-                            "server": "test14",
-                        }
-                    ]
-                },
-            )
-        elif publication_to_mock["dbName"] == "Crossref":
-            requests_mock.get(
-                f"https://api.crossref.org/works/{publication_to_mock['identifier']}",
-                json={
-                    "status": "ok",
-                    "message-type": "work",
-                    "message-version": "1.0.0",
-                    "message": {
-                        "DOI": "10.10/1.2.3",
-                        "source": "Crossref",
-                        "title": ["Crossref test pub title"],
-                        "prefix": "10.10",
-                        "author": [
-                            {"given": "author", "family": "one", "sequence": "first", "affiliation": []},
-                            {"given": "author", "family": "two", "sequence": "additional", "affiliation": []},
-                        ],
-                        "container-title": ["American Heart Journal"],
-                        "abstract": "<jats:title>Abstract</jats:title><jats:p>text test</jats:p>",
-                        "URL": "http://dx.doi.org/10.10/1.2.3",
-                        "published": {"date-parts": [[2024, 5]]},
-                    },
-                },
-            )
-        mocked_publications.append(publication_to_mock)
+    fake_publication_fetch(requests_mock, publications_to_mock)
     # Return a single dict (original behavior) if only one was provided; otherwise the list.
-    return mocked_publications[0] if len(mocked_publications) == 1 else mocked_publications
+    return publications_to_mock[0] if len(publications_to_mock) == 1 else publications_to_mock
 
 
 # Automatically set MAVEDB_TEST_MODE=1 for unit tests, unset for integration tests.
