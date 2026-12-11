@@ -594,6 +594,12 @@ def is_replaces_id_unique_violation(exc: IntegrityError) -> bool:
     return getattr(diag, "constraint_name", None) == "ix_scoresets_replaces_id"
 
 
+def is_meta_analysis_experiment_unique_violation(exc: IntegrityError) -> bool:
+    """Return True if the IntegrityError was a second meta-analysis experiment in one experiment set."""
+    diag = getattr(getattr(exc, "orig", None), "diag", None)
+    return getattr(diag, "constraint_name", None) == "ix_experiments_meta_analysis_experiment_set_id"
+
+
 def find_meta_analyses_for_score_sets(db: Session, urns: list[str]) -> list[ScoreSet]:
     """
     Find all score sets that are meta-analyses for a specified collection of other score sets.

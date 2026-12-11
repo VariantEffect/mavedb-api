@@ -79,6 +79,7 @@ from mavedb.lib.score_sets import (
     fetch_score_set_search_filter_options,
     find_meta_analyses_for_experiment_sets,
     get_annotatable_variants,
+    is_meta_analysis_experiment_unique_violation,
     is_replaces_id_unique_violation,
     readable_score_set_urns,
     refresh_variant_urns,
@@ -2004,7 +2005,7 @@ def create_score_set(
         assert_permission(user_data, experiment, Action.ADD_SCORE_SET)
 
         # Not allow add score set in meta-analysis experiments.
-        if any(s.meta_analyzes_score_sets for s in experiment.score_sets):
+        if experiment.is_meta_analysis:
             raise HTTPException(
                 status_code=409,
                 detail="Score sets may not be added to a meta-analysis experiment.",
@@ -2122,6 +2123,7 @@ def create_score_set(
             meta_analyzes_experiment_set = meta_analyzes_experiment_sets[0]
             experiment = Experiment(
                 experiment_set=meta_analyzes_experiment_set,
+                is_meta_analysis=True,
                 title=item_create.title,
                 short_description=item_create.short_description,
                 abstract_text=item_create.abstract_text,
@@ -2132,6 +2134,7 @@ def create_score_set(
             )
         else:
             experiment = Experiment(
+                is_meta_analysis=True,
                 title=item_create.title,
                 short_description=item_create.short_description,
                 abstract_text=item_create.abstract_text,
@@ -2334,6 +2337,12 @@ def create_score_set(
             raise HTTPException(
                 status_code=409,
                 detail="This score set has already been superseded.",
+            )
+        # Another user's private meta-analysis experiment, hidden from the search above, holds the experiment set.
+        if is_meta_analysis_experiment_unique_violation(e):
+            raise HTTPException(
+                status_code=409,
+                detail="A meta-analysis of these score sets is in progress by another user.",
             )
         raise
     db.refresh(item)
