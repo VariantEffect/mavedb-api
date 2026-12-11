@@ -586,14 +586,12 @@ def get_annotatable_variants(
 def is_replaces_id_unique_violation(exc: IntegrityError) -> bool:
     """
     Return True if the IntegrityError was caused by the unique constraint on score_set.replaces_id.
-    """
-    orig = getattr(exc, "orig", None)
-    if orig is None:
-        return False
 
-    diag = getattr(orig, "diag", None)
-    detail = getattr(diag, "detail", "") or ""
-    return "replaces_id" in detail
+    Matches the index by name: Postgres leaves the violating key out of the error's detail when row-level
+    security is enabled on the table.
+    """
+    diag = getattr(getattr(exc, "orig", None), "diag", None)
+    return getattr(diag, "constraint_name", None) == "ix_scoresets_replaces_id"
 
 
 def find_meta_analyses_for_score_sets(db: Session, urns: list[str]) -> list[ScoreSet]:

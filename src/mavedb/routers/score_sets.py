@@ -2329,10 +2329,11 @@ def create_score_set(
         db.commit()
     except IntegrityError as e:
         db.rollback()
+        # The superseder was hidden from the check above, so say no more than that check does when it can't read it.
         if is_replaces_id_unique_violation(e):
             raise HTTPException(
                 status_code=409,
-                detail="The requested score set has already been superseded.",
+                detail="This score set has already been superseded.",
             )
         raise
     db.refresh(item)
