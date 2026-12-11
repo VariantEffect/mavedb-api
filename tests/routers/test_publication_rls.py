@@ -21,7 +21,7 @@ from mavedb.lib.types.authentication import UserData
 from mavedb.models.publication_identifier import PublicationIdentifier
 from mavedb.models.score_set import ScoreSet
 from mavedb.models.user import User
-from tests.helpers.constants import TEST_BIORXIV_IDENTIFIER, TEST_PUBMED_IDENTIFIER, TEST_USER
+from tests.helpers.constants import TEST_BIORXIV_IDENTIFIER, TEST_PUBMED_IDENTIFIER, TEST_PUBMED_PUBLICATION, TEST_USER
 from tests.helpers.util.experiment import create_experiment
 from tests.helpers.util.score_set import create_seq_score_set
 from tests.helpers.util.user import change_ownership
@@ -168,9 +168,8 @@ def test_search_external_publication_hidden_matches_publication_not_in_mavedb(
         assert response.status_code == 200
         return response.json()
 
-    # The stored row is cited by nothing, so the policy hides it. Without the policy, its stored metadata shows.
-    (stored,) = publication_rows(session, "PubMed", TEST_PUBMED_IDENTIFIER)
-    stored.title = "Stored, not fetched"
+    # A stored row cited by nothing, so the policy hides it. Without the policy, its stored metadata shows.
+    session.add(PublicationIdentifier(**{**TEST_PUBMED_PUBLICATION, "title": "Stored, not fetched"}))
     session.commit()
     visible = search()
     with enforcing():

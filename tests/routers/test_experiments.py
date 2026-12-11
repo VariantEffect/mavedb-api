@@ -9,7 +9,6 @@ import jsonschema
 import pytest
 import requests
 import requests_mock
-from sqlalchemy import select
 
 arq = pytest.importorskip("arq")
 cdot = pytest.importorskip("cdot")
@@ -19,9 +18,7 @@ from mavedb.lib.exceptions import NonexistentOrcidUserError
 from mavedb.lib.validation.urn_re import MAVEDB_TMP_URN_RE
 from mavedb.models.experiment import Experiment as ExperimentDbModel
 from mavedb.models.experiment_set import ExperimentSet as ExperimentSetDbModel
-from mavedb.models.publication_identifier import PublicationIdentifier
 from mavedb.models.score_set import ScoreSet as ScoreSetDbModel
-from mavedb.models.score_set_publication_identifier import ScoreSetPublicationIdentifierAssociation
 from mavedb.view_models.experiment import Experiment, ExperimentCreate
 from mavedb.view_models.orcid import OrcidUser
 from tests.helpers.constants import (
@@ -1631,14 +1628,14 @@ def test_users_get_one_score_set_from_own_experiment_with_a_superseding_score_se
     assert pub_score_set["urn"] not in response_data["scoreSetUrns"]
 
 
-def _publish_experiment(session, data_provider, client, data_files, update=None):
+def _publish_experiment(session, data_provider, client, data_files, update=None, score_set_update=None):
     """Publish an experiment, and return it.
 
     Publishing a score set is the only path that publishes its experiment, so an experiment cannot be
     published without one.
     """
     experiment = create_experiment(client, update)
-    score_set = create_seq_score_set(client, experiment["urn"])
+    score_set = create_seq_score_set(client, experiment["urn"], score_set_update)
     score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
 
     with patch.object(arq.ArqRedis, "enqueue_job", return_value=None):
@@ -1686,29 +1683,30 @@ def test_search_experiments_rejects_explicit_unpublished_search(session, client,
     )
 
 
-def _cite_seeded_publication(session, score_set_urn):
-    publication = session.scalars(
-        select(PublicationIdentifier).where(PublicationIdentifier.identifier == TEST_PUBMED_IDENTIFIER)
-    ).one()
-    score_set = session.scalars(select(ScoreSetDbModel).where(ScoreSetDbModel.urn == score_set_urn)).one()
-    score_set.publication_identifier_associations.append(
-        ScoreSetPublicationIdentifierAssociation(
-            db_name=publication.db_name, identifier=publication.identifier, primary=False
-        )
-    )
-    session.commit()
+CITES_TEST_PUBMED_PUBLICATION = {
+    "secondaryPublicationIdentifiers": [{"identifier": TEST_PUBMED_IDENTIFIER, "dbName": "PubMed"}]
+}
+"""A score set update that cites the publication ``mock_publication_fetch`` fakes below."""
 
 
+@pytest.mark.parametrize(
+    "mock_publication_fetch", [{"dbName": "PubMed", "identifier": TEST_PUBMED_IDENTIFIER}], indirect=True
+)
 def test_search_experiments_publication_filter_matches_only_own_visible_score_sets(
-    session, data_provider, client, setup_router_db, data_files
+    session, data_provider, client, setup_router_db, data_files, mock_publication_fetch
 ):
     """`uncited` catches a filter not tied to the experiment; `cited_privately` one that ignores visibility."""
-    cited = _publish_experiment(session, data_provider, client, data_files, update={"title": "Cited"})
-    _cite_seeded_publication(session, cited["scoreSetUrns"][0])
+    cited = _publish_experiment(
+        session,
+        data_provider,
+        client,
+        data_files,
+        update={"title": "Cited"},
+        score_set_update=CITES_TEST_PUBMED_PUBLICATION,
+    )
 
     cited_privately = _publish_experiment(session, data_provider, client, data_files, update={"title": "Private"})
-    private_score_set = create_seq_score_set(client, cited_privately["urn"])
-    _cite_seeded_publication(session, private_score_set["urn"])
+    create_seq_score_set(client, cited_privately["urn"], CITES_TEST_PUBMED_PUBLICATION)
 
     uncited = _publish_experiment(session, data_provider, client, data_files, update={"title": "Uncited"})
 
@@ -1721,10 +1719,14 @@ def test_search_experiments_publication_filter_matches_only_own_visible_score_se
     assert uncited["urn"] not in returned_urns
 
 
-def test_search_my_experiments_publication_filter_matches_own_private_score_sets(session, client, setup_router_db):
+@pytest.mark.parametrize(
+    "mock_publication_fetch", [{"dbName": "PubMed", "identifier": TEST_PUBMED_IDENTIFIER}], indirect=True
+)
+def test_search_my_experiments_publication_filter_matches_own_private_score_sets(
+    session, client, setup_router_db, mock_publication_fetch
+):
     experiment = create_experiment(client)
-    score_set = create_seq_score_set(client, experiment["urn"])
-    _cite_seeded_publication(session, score_set["urn"])
+    create_seq_score_set(client, experiment["urn"], CITES_TEST_PUBMED_PUBLICATION)
     create_experiment(client, update={"title": "Uncited"})
 
     response = client.post("/api/v1/me/experiments/search", json={"publicationIdentifiers": [TEST_PUBMED_IDENTIFIER]})
