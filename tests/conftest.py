@@ -54,6 +54,7 @@ from tests.helpers.constants import (
     VALID_SCORE_SET_URN,
     VALID_VARIANT_URN,
 )
+from tests.helpers.rls import ENABLE_RLS
 from tests.helpers.util.publication import fake_publication_fetch
 
 sys.path.append(".")
@@ -81,12 +82,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 SEEDED_TABLES = ("controlled_keywords", "licenses", "mondo_terms", "roles")
 """Tables the baseline migration fills with vocabulary, emptied in the test template."""
-
-_enable_rls = os.environ.get("MAVEDB_TEST_ENABLE_RLS", "")
-if _enable_rls not in ("", "1"):
-    raise ValueError(f"MAVEDB_TEST_ENABLE_RLS must be 1 or unset, not {_enable_rls!r}")
-ENABLE_RLS = _enable_rls == "1"
-"""Build the test template with row-level security enabled on every guarded table (#992)."""
 
 
 def _bootstrap_cluster(engine):
