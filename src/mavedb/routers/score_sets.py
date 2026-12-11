@@ -2451,7 +2451,7 @@ def _upload_score_set_variant_data(
     item = db.query(ScoreSet).filter(ScoreSet.urn == urn).one_or_none()
     if not item or not item.urn:
         logger.info(msg="Failed to create variants; The requested score set does not exist.", extra=logging_context())
-        return None
+        raise HTTPException(status_code=404, detail=f"score set with URN '{urn}' not found")
 
     assert_permission(user_data, item, Action.UPDATE)
     assert_permission(user_data, item, Action.SET_SCORES)

@@ -1591,6 +1591,17 @@ def test_cannot_add_scores_to_other_user_score_set(session, client, setup_router
     assert f"score set with URN '{score_set['urn']}' not found" in response_data["detail"]
 
 
+def test_upload_scores_unknown_score_set_returns_not_found(client, setup_lib_db):
+    urn = "tmp:00000000-0000-0000-0000-000000000000"
+    response = client.post(
+        f"/api/v1/score-sets/{urn}/variants/data",
+        files={"scores_file": ("scores.csv", b"hgvs_nt,hgvs_pro,score\nc.1A>G,,1.0\n", "text/csv")},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == f"score set with URN '{urn}' not found"
+
+
 # A user should not be able to add scores to another users' score set. Therefore, they should also not be able
 # to add scores and counts. So long as this test passes (a user cannot add scores to another users' score set),
 # they necessarily will not be able to add scores and counts-- so omit the test for adding scores + counts.
