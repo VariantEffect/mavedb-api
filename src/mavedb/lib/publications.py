@@ -7,7 +7,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Optional, TypeVar, Union
 
 from idutils import is_doi, normalize_doi
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, exists, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -138,6 +138,18 @@ def find_generic_article(
         raise last_fetch_error
 
     return found_articles
+
+
+def publication_author_name_contains(search_text: str) -> ColumnElement[bool]:
+    """Match publications with an author whose name contains `search_text`, ignoring case.
+
+    The text is a bound value compared with `ILIKE`, as the search's other fields are, so quotes and regex
+    characters in it are ordinary characters (#1043).
+    """
+    author_names = func.jsonb_array_elements_text(
+        func.jsonb_path_query_array(PublicationIdentifier.authors, "$[*].name")
+    ).column_valued("author_name")
+    return exists().where(author_names.icontains(search_text))
 
 
 def _stored_publication(db: Session, db_name: str, identifier: str) -> Optional[PublicationIdentifier]:
