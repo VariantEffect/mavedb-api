@@ -22,6 +22,7 @@ from mavedb.lib.mave.constants import (
 )
 from mavedb.lib.mave.utils import is_csv_null
 from mavedb.lib.permissions import Action, has_permission
+from mavedb.lib.publications import publication_author_name_contains
 from mavedb.lib.types.authentication import UserData
 from mavedb.lib.validation.constants.general import null_values_list
 from mavedb.models.allele import Allele
@@ -130,12 +131,7 @@ def build_search_score_sets_query_filter(
                 ScoreSet.publication_identifiers.any(
                     func.lower(PublicationIdentifier.publication_journal).icontains(lower_search_text)
                 ),
-                ScoreSet.publication_identifiers.any(
-                    func.jsonb_path_exists(
-                        PublicationIdentifier.authors,
-                        f"""$[*].name ? (@ like_regex "{lower_search_text}" flag "i")""",
-                    )
-                ),
+                ScoreSet.publication_identifiers.any(publication_author_name_contains(lower_search_text)),
                 ScoreSet.doi_identifiers.any(func.lower(ScoreSetDoiIdentifier.identifier).icontains(lower_search_text)),
                 ScoreSet.target_genes.any(
                     TargetGene.external_identifiers.any(

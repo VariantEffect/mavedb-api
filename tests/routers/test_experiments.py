@@ -1668,6 +1668,58 @@ def test_search_experiments(session, data_provider, client, setup_router_db, dat
     assert response.json()[0]["title"] == experiment["title"]
 
 
+def _publish_experiment_citing_author(session, data_provider, client, data_files, author_name):
+    """Publish an experiment whose only link to `author_name` is the publication it cites."""
+    experiment = _publish_experiment(
+        session,
+        data_provider,
+        client,
+        data_files,
+        update={"primaryPublicationIdentifiers": [{"identifier": TEST_PUBMED_IDENTIFIER, "dbName": "PubMed"}]},
+    )
+
+    publication = session.scalars(
+        select(PublicationIdentifier).where(PublicationIdentifier.identifier == TEST_PUBMED_IDENTIFIER)
+    ).one()
+    publication.authors = [{"name": author_name, "primary": True}]
+    session.commit()
+
+    return experiment
+
+
+# An invalid regex only errors once it is evaluated against an author's name, so each case needs a cited author.
+@pytest.mark.parametrize("search_text", ['"C1q"', "(+)-ABA", "a\\", "[abc", "*"])
+def test_search_experiments_accepts_quote_and_regex_characters(
+    session, data_provider, client, setup_router_db, data_files, search_text
+):
+    _publish_experiment_citing_author(session, data_provider, client, data_files, "Jane Smith")
+
+    response = client.post("/api/v1/experiments/search", json={"text": search_text})
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_search_experiments_matches_publication_author(session, data_provider, client, setup_router_db, data_files):
+    experiment = _publish_experiment_citing_author(session, data_provider, client, data_files, "Jane Smith")
+
+    response = client.post("/api/v1/experiments/search", json={"text": "smith"})
+
+    assert response.status_code == 200
+    assert [item["urn"] for item in response.json()] == [experiment["urn"]]
+
+
+def test_search_experiments_matches_publication_author_literally(
+    session, data_provider, client, setup_router_db, data_files
+):
+    _publish_experiment_citing_author(session, data_provider, client, data_files, "Jane Smith")
+
+    response = client.post("/api/v1/experiments/search", json={"text": "s...h"})
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
 def test_search_experiments_excludes_unpublished(session, data_provider, client, setup_router_db, data_files):
     """The public search endpoint serves published experiments only.
 
