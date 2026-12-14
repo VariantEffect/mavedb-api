@@ -3216,8 +3216,11 @@ def _publish_score_set_citing_author(session, data_provider, client, data_files,
 
 # An invalid regex only errors once it is evaluated against an author's name, so each case needs a cited author.
 @pytest.mark.parametrize("search_text", ['"C1q"', "(+)-ABA", "a\\", "[abc", "*"])
+@pytest.mark.parametrize(
+    "mock_publication_fetch", [{"dbName": "PubMed", "identifier": TEST_PUBMED_IDENTIFIER}], indirect=True
+)
 def test_search_public_score_sets_accepts_quote_and_regex_characters(
-    session, data_provider, client, setup_router_db, data_files, search_text
+    session, data_provider, client, setup_router_db, data_files, mock_publication_fetch, search_text
 ):
     _publish_score_set_citing_author(session, data_provider, client, data_files, "Jane Smith")
 
@@ -3227,8 +3230,11 @@ def test_search_public_score_sets_accepts_quote_and_regex_characters(
     assert response.json()["scoreSets"] == []
 
 
+@pytest.mark.parametrize(
+    "mock_publication_fetch", [{"dbName": "PubMed", "identifier": TEST_PUBMED_IDENTIFIER}], indirect=True
+)
 def test_search_public_score_sets_matches_publication_author(
-    session, data_provider, client, setup_router_db, data_files
+    session, data_provider, client, setup_router_db, data_files, mock_publication_fetch
 ):
     score_set = _publish_score_set_citing_author(session, data_provider, client, data_files, "Jane Smith")
 
@@ -3238,8 +3244,11 @@ def test_search_public_score_sets_matches_publication_author(
     assert [item["urn"] for item in response.json()["scoreSets"]] == [score_set["urn"]]
 
 
+@pytest.mark.parametrize(
+    "mock_publication_fetch", [{"dbName": "PubMed", "identifier": TEST_PUBMED_IDENTIFIER}], indirect=True
+)
 def test_search_public_score_sets_matches_publication_author_literally(
-    session, data_provider, client, setup_router_db, data_files
+    session, data_provider, client, setup_router_db, data_files, mock_publication_fetch
 ):
     _publish_score_set_citing_author(session, data_provider, client, data_files, "Jane Smith")
 

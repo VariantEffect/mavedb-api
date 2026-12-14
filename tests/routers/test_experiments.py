@@ -9,6 +9,7 @@ import jsonschema
 import pytest
 import requests
 import requests_mock
+from sqlalchemy import select
 
 arq = pytest.importorskip("arq")
 cdot = pytest.importorskip("cdot")
@@ -18,6 +19,7 @@ from mavedb.lib.exceptions import NonexistentOrcidUserError
 from mavedb.lib.validation.urn_re import MAVEDB_TMP_URN_RE
 from mavedb.models.experiment import Experiment as ExperimentDbModel
 from mavedb.models.experiment_set import ExperimentSet as ExperimentSetDbModel
+from mavedb.models.publication_identifier import PublicationIdentifier
 from mavedb.models.score_set import ScoreSet as ScoreSetDbModel
 from mavedb.view_models.experiment import Experiment, ExperimentCreate
 from mavedb.view_models.orcid import OrcidUser
@@ -1687,8 +1689,11 @@ def _publish_experiment_citing_author(session, data_provider, client, data_files
 
 # An invalid regex only errors once it is evaluated against an author's name, so each case needs a cited author.
 @pytest.mark.parametrize("search_text", ['"C1q"', "(+)-ABA", "a\\", "[abc", "*"])
+@pytest.mark.parametrize(
+    "mock_publication_fetch", [{"dbName": "PubMed", "identifier": TEST_PUBMED_IDENTIFIER}], indirect=True
+)
 def test_search_experiments_accepts_quote_and_regex_characters(
-    session, data_provider, client, setup_router_db, data_files, search_text
+    session, data_provider, client, setup_router_db, data_files, mock_publication_fetch, search_text
 ):
     _publish_experiment_citing_author(session, data_provider, client, data_files, "Jane Smith")
 
@@ -1698,7 +1703,12 @@ def test_search_experiments_accepts_quote_and_regex_characters(
     assert response.json() == []
 
 
-def test_search_experiments_matches_publication_author(session, data_provider, client, setup_router_db, data_files):
+@pytest.mark.parametrize(
+    "mock_publication_fetch", [{"dbName": "PubMed", "identifier": TEST_PUBMED_IDENTIFIER}], indirect=True
+)
+def test_search_experiments_matches_publication_author(
+    session, data_provider, client, setup_router_db, data_files, mock_publication_fetch
+):
     experiment = _publish_experiment_citing_author(session, data_provider, client, data_files, "Jane Smith")
 
     response = client.post("/api/v1/experiments/search", json={"text": "smith"})
@@ -1707,8 +1717,11 @@ def test_search_experiments_matches_publication_author(session, data_provider, c
     assert [item["urn"] for item in response.json()] == [experiment["urn"]]
 
 
+@pytest.mark.parametrize(
+    "mock_publication_fetch", [{"dbName": "PubMed", "identifier": TEST_PUBMED_IDENTIFIER}], indirect=True
+)
 def test_search_experiments_matches_publication_author_literally(
-    session, data_provider, client, setup_router_db, data_files
+    session, data_provider, client, setup_router_db, data_files, mock_publication_fetch
 ):
     _publish_experiment_citing_author(session, data_provider, client, data_files, "Jane Smith")
 
