@@ -16,6 +16,7 @@ from mavedb.lib.csv.entries import (
     clinvar_namespace_entries,
     clinvar_release_namespaces,
     score_sets_have_current_mappings,
+    score_sets_have_minted_pre_mapped_vrs,
     static_namespace_entry,
 )
 from mavedb.lib.csv.fetch import CSV_BATCH_SIZE, ScoreSetScope, iter_csv_rows, unused_hgvs_columns
@@ -126,6 +127,10 @@ def available_score_set_csv_namespaces(
     if score_sets_have_current_mappings(db, score_set_ids, as_of=as_of):
         entries.extend(static_namespace_entry(ns) for ns in MAPPING_DERIVED_NAMESPACES)
         entries.extend(clinvar_namespace_entries(clinvar_release_namespaces(db, score_set_ids, as_of=as_of)))
+    elif score_sets_have_minted_pre_mapped_vrs(db, score_set_ids):
+        # Unmapped but minted: mavedb still has something to serve — pre_mapped_vrs_id comes off the
+        # variant (#872). Its other columns are mapping-sourced and render as NA for these rows.
+        entries.append(static_namespace_entry(CsvNamespace.REFERENCE_HGVS))
 
     # Every calibration the score set defines is offered, rangeless ones included.
     calibrations = db.scalars(

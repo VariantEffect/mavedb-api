@@ -234,6 +234,13 @@ PRE_MAPPED_IDENTIFIER = "ga4gh:VA.PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP"
 
 
 def _set_pre_mapped_digest(session, variant, digest):
+    """The variant's own minted pre-mapped digest, which is what the lookup matches (#872)."""
+    variant.pre_mapped_vrs_digest = digest
+    session.commit()
+
+
+def _set_mapper_pre_mapped_digest(session, variant, digest):
+    """The mapper's pre-mapped digest on the mapping record — mapping history, no longer looked up."""
     record = session.scalar(select(MappingRecordDbModel).where(MappingRecordDbModel.variant_id == variant.id))
     record.vrs_digest = digest
     session.commit()
@@ -293,6 +300,45 @@ def test_lookup_variants_by_pre_mapped_vrs_identifier_of_an_unmapped_variant(
     assert response.json() == [
         {"variantUrn": f"{score_set['urn']}#1", "clingenAlleleId": None, "vrsId": None, "level": None}
     ]
+
+
+def test_lookup_variants_by_pre_mapped_vrs_identifier_of_a_variant_with_no_mapping_record(
+    client, session, data_provider, data_files, setup_router_db
+):
+    """The minted digest is a column on the variant, so a variant the mapper never reached at all —
+    no mapping record of any kind — is findable by it, with a null allele (#872)."""
+    experiment = create_experiment(client)
+    score_set = create_seq_score_set_with_variants(
+        client, session, data_provider, experiment["urn"], data_files / "scores.csv"
+    )
+    variant = session.scalar(select(VariantDbModel).where(VariantDbModel.urn == f"{score_set['urn']}#1"))
+    _set_pre_mapped_digest(session, variant, PRE_MAPPED_IDENTIFIER)
+
+    response = client.get(f"/api/v1/variants/vrs/{quote_plus(PRE_MAPPED_IDENTIFIER)}")
+
+    assert response.status_code == 200
+    assert response.json() == [
+        {"variantUrn": f"{score_set['urn']}#1", "clingenAlleleId": None, "vrsId": None, "level": None}
+    ]
+
+
+def test_lookup_by_a_pre_mapped_identifier_only_the_mapper_produced_finds_nothing(
+    client, session, data_provider, data_files, setup_router_db
+):
+    """Each variant has one pre-mapped identifier, the minted one. An identifier only the mapper ever
+    produced stops resolving — the cost #872 accepts for not carrying two per variant."""
+    experiment = create_experiment(client)
+    score_set = create_seq_score_set_with_variants(
+        client, session, data_provider, experiment["urn"], data_files / "scores.csv"
+    )
+    variant = session.scalar(select(VariantDbModel).where(VariantDbModel.urn == f"{score_set['urn']}#1"))
+    seed_mapping_record(session, variant, assay_level="cdna", alleles=[])
+    _set_mapper_pre_mapped_digest(session, variant, PRE_MAPPED_IDENTIFIER)
+
+    response = client.get(f"/api/v1/variants/vrs/{quote_plus(PRE_MAPPED_IDENTIFIER)}")
+
+    assert response.status_code == 200
+    assert response.json() == []
 
 
 def test_lookup_variants_by_vrs_identifier_reports_a_variant_once_when_pre_and_post_mapped_agree(

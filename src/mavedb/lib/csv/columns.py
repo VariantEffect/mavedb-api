@@ -123,7 +123,9 @@ class CsvPlan:
                     resolver = _for_namespace(namespace, resolver)
 
                 header = f"{prefix}.{column_key}" if prefix else column_key
-                cells.append(CsvCell(header=header, source=spec.source, read=resolver))
+                # Per column, not per namespace: mavedb.pre_mapped_vrs_id reads off the variant while
+                # the rest of that namespace reads off the mapping (#872).
+                cells.append(CsvCell(header=header, source=spec.source_for(column_key), read=resolver))
 
         headers = [cell.header for cell in cells]
         duplicates = sorted({header for header in headers if headers.count(header) > 1})

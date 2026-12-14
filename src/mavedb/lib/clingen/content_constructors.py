@@ -35,8 +35,8 @@ def construct_ldh_submission_subject(hgvs: str) -> LdhContentSubject:
 def construct_ldh_submission_entity(
     variant: Variant, mapping_record: MappingRecord, allele: Allele
 ) -> LdhContentLinkedData:
-    # Pre-mapped data and the mapping API version live on the per-variant MappingRecord;
-    # post-mapped data lives on the (cross-variant deduped) Allele.
+    # The pre-mapped VRS is the variant's own minted one (#872); the mapping API version still comes
+    # from the per-variant MappingRecord, and post-mapped data from the (cross-variant deduped) Allele.
     return {
         # TODO(#372): We try to make all possible fields that are non-nullable represented that way.
         "MaveDBMapping": [
@@ -45,7 +45,7 @@ def construct_ldh_submission_entity(
                     "mavedb_id": variant.urn,  # type: ignore
                     "score": variant.data["score_data"]["score"],  # type: ignore
                     "score_set_description": variant.score_set.short_description,  # type: ignore
-                    "pre_mapped": mapping_record.pre_mapped,
+                    "pre_mapped": variant.pre_mapped_vrs,
                     "post_mapped": allele.post_mapped,
                     "mapping_api_version": mapping_record.mapping_api_version,
                 },

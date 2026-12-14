@@ -213,9 +213,11 @@ def seed_annotation_substrate(db, score_set, *, skip_first=False, pre_mapped=Non
     mirrors what the mapping pipeline writes. (Global seeding from ``mock_worker_vrs_mapping`` is
     deferred to Slice 5.2/5.3, where it can be reconciled with the clinical-controls seeding.)
 
-    ``pre_mapped`` sets the assayed-level VRS on each record (the flat ``preMapped`` on the variant
-    detail). With ``skip_first=True`` the first variant is left un-mapped on the new substrate (for the
-    "some variants were not mapped" cases). Returns the score set's variants in id order.
+    ``pre_mapped`` sets the assayed-level VRS. It is written to the variant's minted
+    ``pre_mapped_vrs`` — which is what the flat ``preMapped`` on the variant detail now reads (#872) —
+    and to the record, which keeps the mapper's own copy as mapping history. With ``skip_first=True``
+    the first variant is left un-mapped on the new substrate (for the "some variants were not mapped"
+    cases). Returns the score set's variants in id order.
     """
     variants = db.scalars(
         select(VariantDbModel)
@@ -224,6 +226,11 @@ def seed_annotation_substrate(db, score_set, *, skip_first=False, pre_mapped=Non
         .order_by(VariantDbModel.id)
     ).all()
     for variant in variants[1:] if skip_first else variants:
+        if pre_mapped is not None:
+            variant.pre_mapped_vrs = pre_mapped
+            variant.pre_mapped_vrs_digest = pre_mapped.get("id")
+            db.add(variant)
+            db.commit()
         seed_mapping_record(
             db,
             variant,

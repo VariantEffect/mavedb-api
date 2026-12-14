@@ -1,4 +1,9 @@
+from typing import Optional
+
 class VariantPosition:
+    position: int
+    amino_acid: Optional[str]
+
     def __repr__(self) -> str: ...
     def __lt__(self, other: object) -> bool: ...
     def __eq__(self, other: object) -> bool: ...

@@ -336,6 +336,7 @@ REFERENCE_HGVS_HEADERS = [
     "mavedb.post_mapped_hgvs_c",
     "mavedb.post_mapped_hgvs_at_assay_level",
     "mavedb.post_mapped_vrs_id",
+    "mavedb.pre_mapped_vrs_id",
 ]
 
 
@@ -379,6 +380,17 @@ def test_csv_plan_build(namespaces, expected_headers, expected_parameters):
 
     assert plan.headers == [*CORE_HEADERS, *expected_headers]
     assert plan.parameters == expected_parameters
+
+
+@pytest.mark.unit
+def test_csv_plan_build_gives_each_cell_its_own_column_source():
+    """Every mavedb cell reads off the mapping except pre_mapped_vrs_id, which is minted onto the
+    variant (#872) and so is served for variants the mapper never reached."""
+    plan = CsvPlan.build(SAMPLE_DATASET_COLUMNS, ["mavedb"], namespaced=True)
+    sources = {cell.header: cell.source for cell in plan.cells}
+
+    assert sources["mavedb.pre_mapped_vrs_id"] is RowSource.VARIANT
+    assert sources["mavedb.post_mapped_vrs_id"] is RowSource.MAPPING
 
 
 # ---------------------------------------------------------------------------

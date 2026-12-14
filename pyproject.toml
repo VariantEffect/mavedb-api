@@ -118,6 +118,19 @@ ignore_missing_imports = true
 module = "ga4gh.*"
 follow_untyped_imports = true
 
+# bioutils ships no py.typed marker and no useful type information to read directly (plain functions,
+# no pydantic models), so there's nothing follow_untyped_imports would gain over ignoring it.
+[[tool.mypy.overrides]]
+module = "bioutils.*"
+ignore_missing_imports = true
+
+# biocommons hgvs ships no py.typed marker. pre_mapped_vrs.py reads several attributes off the
+# SequenceVariant/PosEdit/BaseOffsetPosition objects its parser and mapper return, so a handful of
+# inline ignores on the import lines wouldn't cover the attribute access those values need too.
+[[tool.mypy.overrides]]
+module = "hgvs.*"
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
 asyncio_mode = 'strict'

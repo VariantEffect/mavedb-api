@@ -21,6 +21,11 @@ given archive was generated.
   `csv/{urn}.annotations.csv` on `mavedb.post_mapped_vrs_id`. No part of this file is
   withheld on score-calibration visibility grounds, because none of it is derived
   from a calibration.
+- **`mavedb.pre_mapped_vrs_id`** in `csv/{urn}.annotations.csv` — the GA4GH VRS
+  identifier of the pre-mapped allele, joining to `pre_mapped.id` in
+  `vrs/{urn}.vrs.ndjson`. It is the only column in the `mavedb.` group that does not
+  come from the mapping pipeline, so it is populated for variants whose
+  `mavedb.post_mapped_*` columns are all `NA`.
 
 ### Deprecated
 
@@ -36,6 +41,17 @@ given archive was generated.
 
 ### Changed
 
+- **`pre_mapped` in `vrs/{urn}.vrs.ndjson` is now minted by MaveDB** from the
+  depositor's own HGVS on the target's own reference sequence, rather than being
+  whatever the mapping pipeline recorded. Same coordinate frame, different
+  provenance: it is now present for every variant with a mintable submitted HGVS,
+  including variants the pipeline never placed, and is `null` only where there is no
+  allele to mint (a wild-type or synonymous sentinel, a frameshift, or an
+  unresolvable reference sequence). Previously it was `null` wherever the pipeline had
+  recorded no assay-frame VRS. For a variant mapped before this change the minted
+  object can differ from the pipeline's, which the legacy
+  `mapped/{urn}.mapped-variants.json` still carries under `preMapped`; prefer the
+  minted one. Which variants appear in the file is unchanged.
 - **`va/{urn}.va.ndjson` follows VA-Spec 1.1.0 and Cat-VRS 1.1.1.** Field renames
   consumers must follow: a study result's `focusVariant` is `focus`; a proposition's
   `subjectVariant` is `subject`, and `objectCondition` / `objectSequenceFeature` are

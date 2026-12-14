@@ -72,6 +72,17 @@ def test_construct_ldh_submission_entity(mock_variant, mock_mapping_record, mock
     )
 
 
+def test_ldh_submission_sends_the_variants_minted_pre_mapped_vrs(mock_variant, mock_mapping_record, mock_allele):
+    """The submitted pre_mapped is the variant's minted VRS (#872), not the mapping record's, which
+    stays mapping history."""
+    mock_variant.pre_mapped_vrs = {"type": "Allele", "id": "ga4gh:VA.minted"}
+    mock_mapping_record.pre_mapped = {"type": "Allele", "id": "ga4gh:VA.the-mappers"}
+
+    result = construct_ldh_submission_entity(mock_variant, mock_mapping_record, mock_allele)
+
+    assert result["MaveDBMapping"][0]["entContent"]["pre_mapped"] == {"type": "Allele", "id": "ga4gh:VA.minted"}
+
+
 def test_construct_ldh_submission(mock_variant, mock_mapping_record, mock_allele):
     variant_content = [
         (TEST_HGVS_IDENTIFIER, mock_variant, mock_mapping_record, mock_allele),
