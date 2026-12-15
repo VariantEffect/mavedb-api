@@ -23,7 +23,6 @@ from sqlalchemy import Connection, Engine, text
 from mavedb.db.bootstrap import role_problems, schema_privilege_problems
 from mavedb.db.principal import ACTIVE_ROLES_SETTING, USER_ID_SETTING
 from mavedb.db.rls import API_ROLE, FUNCTIONS, NOT_YET_ENABLED, RELATIONS, WORKER_ROLE, ApiAccess
-from mavedb.lib.slack import send_slack_error, send_slack_message
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +226,9 @@ def report_at_startup(process: str, engine: Engine, role: str) -> None:
         engine: Connects as the process's own database login.
         role: The role that login should be.
     """
+    # slack_sdk is a server extra, and the checks themselves must import without it.
+    from mavedb.lib.slack import send_slack_error, send_slack_message
+
     try:
         with engine.connect() as conn:
             problems = login_problems(conn, role) + rls_problems(conn)
