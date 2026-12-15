@@ -12,7 +12,7 @@ import asyncio
 from concurrent import futures
 
 from mavedb.data_providers.services import cdot_rest, seqrepo_data_proxy
-from mavedb.db import rls_checks
+from mavedb.db import rls_startup
 from mavedb.db.rls import WORKER_ROLE
 from mavedb.db.session import engine
 from mavedb.worker.settings.constants import MAX_JOBS
@@ -52,7 +52,7 @@ def standalone_ctx():
 async def startup(ctx):
     ctx["pool"] = process_pool()
     # In a thread, so the checks' synchronous database calls stay off the event loop.
-    await asyncio.to_thread(rls_checks.report_at_startup, "worker", engine, WORKER_ROLE)
+    await asyncio.to_thread(rls_startup.report_at_startup, "worker", engine, WORKER_ROLE)
 
 
 async def shutdown(ctx):

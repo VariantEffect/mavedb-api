@@ -18,7 +18,7 @@ from httpx import AsyncClient
 from sqlalchemy import Column, Float, Integer, MetaData, String, Table, select
 
 from mavedb import deps
-from mavedb.db import rls_checks
+from mavedb.db import rls_startup
 from mavedb.db.session import create_engine, sessionmaker
 from mavedb.deps import get_seqrepo, get_worker, hgvs_data_provider
 from mavedb.lib import authentication
@@ -312,7 +312,7 @@ def skip_startup_rls_checks(monkeypatch):
     They connect with the ``DB_*`` environment variables, not to the test's database.
     ``tests/db/test_rls_checks.py`` runs them, and the startup hooks, against it.
     """
-    monkeypatch.setattr(rls_checks, "report_at_startup", lambda process, engine, role: None)
+    monkeypatch.setattr(rls_startup, "report_at_startup", lambda process, engine, role: None)
 
 
 @pytest.fixture()

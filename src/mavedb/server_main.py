@@ -12,7 +12,7 @@ from pydantic.json_schema import models_json_schema
 from sqlalchemy.orm import configure_mappers
 
 from mavedb import __version__
-from mavedb.db import rls_checks
+from mavedb.db import rls_startup
 from mavedb.db.rls import API_ROLE
 from mavedb.db.session import engine
 from mavedb.db.timeouts import SLOW_STATEMENT_SECONDS, apply_api_timeouts, observe_statements
@@ -67,7 +67,7 @@ observe_statements(engine, SLOW_STATEMENT_SECONDS)
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # Starlette only accepts an async lifespan, so the checks' database work runs in a thread.
-    await run_in_threadpool(rls_checks.report_at_startup, "api", engine, API_ROLE)
+    await run_in_threadpool(rls_startup.report_at_startup, "api", engine, API_ROLE)
     yield
 
 

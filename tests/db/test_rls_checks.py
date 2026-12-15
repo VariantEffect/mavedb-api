@@ -19,20 +19,20 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from mavedb import server_main
-from mavedb.db import bootstrap, rls_checks
+from mavedb.db import bootstrap, rls_checks, rls_startup
 from mavedb.db.rls import API_ROLE, CARVE_OUT, FUNCTIONS, GUARDED, NOT_YET_ENABLED, OWNER_ROLE, RELATIONS, WORKER_ROLE
 from mavedb.db.rls import Function as FunctionEntry
 from mavedb.db.rls_checks import (
     enforcement_problems,
     function_problems,
     materialized_view_problems,
-    report_at_startup,
     rls_problems,
     role_setup_problems,
     table_problems,
     view_problems,
     worker_policy_problems,
 )
+from mavedb.db.rls_startup import report_at_startup
 from mavedb.worker.settings import lifecycle
 
 pytestmark = pytest.mark.integration
@@ -350,7 +350,7 @@ def unlisted_table(session):
 @pytest.fixture
 def startup_checks(monkeypatch):
     """Undo the suite-wide stub, so the startup hooks run the real checks."""
-    monkeypatch.setattr(rls_checks, "report_at_startup", report_at_startup)
+    monkeypatch.setattr(rls_startup, "report_at_startup", report_at_startup)
 
 
 @pytest.mark.usefixtures("startup_checks", "unlisted_table")
