@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import os
+import re
 import time
 from datetime import datetime
 from typing import Optional, Union
@@ -9,11 +10,15 @@ import requests
 from jose import jwt
 
 from mavedb.lib.clingen.constants import (
+    CAR_SUBMISSION_BACKOFF_SECONDS,
+    CAR_SUBMISSION_MAX_ATTEMPTS,
+    CAR_SUBMISSION_MAX_BACKOFF_SECONDS,
     CLINGEN_HTTP_TIMEOUT,
     GENBOREE_ACCOUNT_NAME,
     GENBOREE_ACCOUNT_PASSWORD,
     GENBOREE_AUTH_URL,
 )
+from mavedb.lib.http import request_with_backoff
 from mavedb.lib.logging.context import (
     increment_logging_context,
     logging_context,
@@ -81,23 +86,39 @@ class ClinGenAlleleRegistryService:
     def dispatch_submissions(
         self, content_submissions: list[str]
     ) -> list[Union[ClinGenAllele, ClinGenSubmissionError]]:
+        """Register a batch of HGVS strings with the Allele Registry.
+
+        A 429, a 5xx or a connection error is retried with backoff (see ``request_with_backoff``), up to
+        ``CAR_SUBMISSION_MAX_ATTEMPTS`` attempts. Any other failure is not retried.
+
+        Args:
+            content_submissions: The HGVS strings to register.
+
+        Returns:
+            CAR's results, one per submitted HGVS and in order, or an empty list if the request failed.
+        """
         # A job dispatches in batches, so these count across all of them.
         increment_logging_context("car_submission_count", len(content_submissions))
+        logger.info(msg="Dispatching ClinGen Allele Registry submission...", extra=logging_context())
 
         try:
-            logger.info(msg="Dispatching ClinGen Allele Registry submission...", extra=logging_context())
-            request_url = self.construct_auth_url(f"{self.url}/alleles?file=hgvs")
-
-            response = requests.put(
-                url=request_url,
-                data="\n".join(content_submissions),
-                timeout=CLINGEN_HTTP_TIMEOUT,
+            response = request_with_backoff(
+                # gbTime is part of the signature, so every attempt needs a URL signed afresh.
+                lambda: requests.put(
+                    url=self.construct_auth_url(f"{self.url}/alleles?file=hgvs"),
+                    data="\n".join(content_submissions),
+                    timeout=CLINGEN_HTTP_TIMEOUT,
+                ),
+                max_attempts=CAR_SUBMISSION_MAX_ATTEMPTS,
+                backoff_seconds=CAR_SUBMISSION_BACKOFF_SECONDS,
+                max_backoff_seconds=CAR_SUBMISSION_MAX_BACKOFF_SECONDS,
+                # A read timeout has already spent the full read budget on this batch, so only retry failures to connect.
+                retry_exceptions=(requests.exceptions.ConnectionError,),
             )
-            response.raise_for_status()
-
-        except (requests.exceptions.RequestException, requests.exceptions.HTTPError) as exc:
-            record_exception(exc)
-            logger.error(msg="Failed to dispatch CAR submission.", exc_info=exc, extra=logging_context())
+        except requests.exceptions.RequestException as exc:
+            failure = _without_signature(exc)
+            record_exception(failure)
+            logger.error(msg="Failed to dispatch CAR submission.", exc_info=failure, extra=logging_context())
             return []
 
         response_data: list[Union[ClinGenAllele, ClinGenSubmissionError]] = response.json()
@@ -105,6 +126,24 @@ class ClinGenAlleleRegistryService:
         logger.info(msg="Successfully dispatched CAR submission.", extra=logging_context())
 
         return response_data
+
+
+_GENBOREE_SIGNATURE = re.compile(r"&gbLogin=[^&\s'\"]*|&gbTime=[^&\s'\"]*|&gbToken=[^&\s'\"]*")
+
+
+def _without_signature(exc: requests.exceptions.RequestException) -> requests.exceptions.RequestException:
+    """A copy of a failed CAR request's exception whose message drops the Genboree signature.
+
+    requests puts the full signed URL into the messages of both HTTP and connection errors, and the logging context
+    records exception messages, so logging the original would leak a valid ``gbToken``. The copy also drops the
+    exception chain, whose urllib3 errors carry the same URL.
+    """
+    message = _GENBOREE_SIGNATURE.sub("", str(exc))
+    try:
+        redacted = type(exc)(message)
+    except TypeError:
+        redacted = requests.exceptions.RequestException(message)
+    return redacted.with_traceback(exc.__traceback__)
 
 
 class ClinGenLdhService:

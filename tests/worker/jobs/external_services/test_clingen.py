@@ -4,9 +4,11 @@ import pytest
 
 pytest.importorskip("arq")
 
+import json
 from copy import deepcopy
 from unittest.mock import MagicMock, patch
 
+import requests
 from sqlalchemy import select
 
 from mavedb.lib.annotation_status_manager import AnnotationStatusManager
@@ -750,6 +752,72 @@ class TestClingenSubmitScoreSetMappingsToCarUnit:
         for event in events:
             assert event.disposition == "present"
             assert event.allele_id is not None
+
+    async def test_submit_score_set_mappings_to_car_rate_limited_then_accepted_registers_batch(
+        self,
+        mock_worker_ctx,
+        session,
+        with_submit_score_set_mappings_to_car_job,
+        submit_score_set_mappings_to_car_sample_job_run,
+        mock_s3_client,
+        sample_score_dataframe,
+        sample_count_dataframe,
+        with_dummy_setup_jobs,
+        dummy_variant_creation_job_run,
+        dummy_variant_mapping_job_run,
+    ):
+        """CAR throttles the only batch once, then accepts it: the retry registers the batch and the job succeeds."""
+        await create_mappings_in_score_set(
+            session,
+            mock_s3_client,
+            mock_worker_ctx,
+            sample_score_dataframe,
+            sample_count_dataframe,
+            dummy_variant_creation_job_run,
+            dummy_variant_mapping_job_run,
+        )
+        alleles = session.scalars(select(Allele)).all()
+        assert len(alleles) == 1
+
+        def car_put(url, data, timeout):
+            response = requests.Response()
+            response.url = url
+            if car_put.calls == 0:
+                response.status_code = 429
+                response.headers["Retry-After"] = "1"
+                response._content = b"{}"
+            else:
+                response.status_code = 200
+                response._content = json.dumps([_car_response(f"CA{alleles[0].id}", alleles[0])]).encode()
+            car_put.calls += 1
+            return response
+
+        car_put.calls = 0
+
+        with (
+            patch("mavedb.lib.clingen.services.requests.put", side_effect=car_put) as mock_put,
+            patch("mavedb.lib.http.time.sleep"),
+            patch("mavedb.lib.clingen.services.GENBOREE_ACCOUNT_NAME", "testuser"),
+            patch("mavedb.lib.clingen.services.GENBOREE_ACCOUNT_PASSWORD", "testpass"),
+            patch("mavedb.worker.jobs.external_services.clingen.CAR_SUBMISSION_ENDPOINT", "http://fake-endpoint"),
+            patch("mavedb.worker.jobs.external_services.clingen.CLIN_GEN_SUBMISSION_ENABLED", True),
+        ):
+            result = await submit_score_set_mappings_to_car(
+                mock_worker_ctx,
+                submit_score_set_mappings_to_car_sample_job_run.id,
+                JobManager(session, mock_worker_ctx["redis"], submit_score_set_mappings_to_car_sample_job_run.id),
+            )
+
+        assert result.status == JobStatus.SUCCEEDED
+        assert mock_put.call_count == 2
+
+        session.refresh(alleles[0])
+        assert alleles[0].clingen_allele_id == f"CA{alleles[0].id}"
+
+        events = session.scalars(
+            select(AnnotationStatus).where(AnnotationStatus.annotation_type == "clingen_allele_id")
+        ).all()
+        assert [event.disposition for event in events] == ["present"]
 
     async def test_submit_score_set_mappings_to_car_preexisting(
         self,
