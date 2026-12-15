@@ -1,8 +1,11 @@
 # ruff: noqa: E402
 
+import itertools
+import logging
 import os
 from datetime import datetime
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 import requests
@@ -11,6 +14,7 @@ arq = pytest.importorskip("arq")
 cdot = pytest.importorskip("cdot")
 
 from mavedb.lib.clingen.constants import (
+    CAR_SUBMISSION_MAX_ATTEMPTS,
     CLINGEN_HTTP_TIMEOUT,
     GENBOREE_ACCOUNT_NAME,
     GENBOREE_ACCOUNT_PASSWORD,
@@ -289,3 +293,107 @@ class TestClinGenAlleleRegistryService:
         content_submissions = ["NM_0001:c.1A>G"]
         result = car_service.dispatch_submissions(content_submissions)
         assert result == []
+
+
+def _car_http_response(url, status_code, body=b"{}"):
+    """A real ``requests.Response``, so ``raise_for_status`` builds its message from the signed URL as in production."""
+    response = requests.Response()
+    response.status_code = status_code
+    response.url = url
+    response._content = body
+    return response
+
+
+@patch("mavedb.lib.clingen.services.GENBOREE_ACCOUNT_NAME", "testuser")
+@patch("mavedb.lib.clingen.services.GENBOREE_ACCOUNT_PASSWORD", "testpass")
+@patch("mavedb.lib.http.time.sleep")
+@patch("mavedb.lib.clingen.services.requests.put")
+class TestClinGenAlleleRegistryServiceRetry:
+    submissions = ["NM_0001:c.1A>G", "NM_0001:c.2A>G"]
+
+    def _respond_with(self, *outcomes):
+        """A ``requests.put`` stand-in answering each attempt with the next outcome: a status code or an exception.
+
+        A 200 returns one result per submitted HGVS, as CAR does.
+        """
+        outcomes_iter = iter(outcomes)
+
+        def put(url, data, timeout):
+            outcome = next(outcomes_iter)
+            if isinstance(outcome, type) and issubclass(outcome, BaseException):
+                raise outcome(f"Max retries exceeded with url: {url}")
+            if outcome == 200:
+                body = ("[" + ",".join(f'{{"@id": "CA{i}"}}' for i, _ in enumerate(data.split("\n"))) + "]").encode()
+                return _car_http_response(url, 200, body)
+            return _car_http_response(url, outcome)
+
+        return put
+
+    @pytest.mark.parametrize(
+        "transient",
+        [429, 503, 524, requests.exceptions.ConnectionError],
+        ids=["429", "503", "524", "connection_error"],
+    )
+    def test_dispatch_submissions_transient_failure_then_success_returns_registered_alleles(
+        self, mock_put, mock_sleep, car_service, transient
+    ):
+        mock_put.side_effect = self._respond_with(transient, 200)
+
+        result = car_service.dispatch_submissions(self.submissions)
+
+        assert [allele["@id"] for allele in result] == ["CA0", "CA1"]
+        assert mock_put.call_count == 2
+
+    def test_dispatch_submissions_persistent_rate_limit_stops_at_attempt_limit_and_returns_empty(
+        self, mock_put, mock_sleep, car_service
+    ):
+        mock_put.side_effect = self._respond_with(*[429] * CAR_SUBMISSION_MAX_ATTEMPTS)
+
+        result = car_service.dispatch_submissions(self.submissions)
+
+        assert result == []
+        assert mock_put.call_count == CAR_SUBMISSION_MAX_ATTEMPTS
+
+    @pytest.mark.parametrize(
+        "permanent",
+        [400, 404, requests.exceptions.ReadTimeout],
+        ids=["400", "404", "read_timeout"],
+    )
+    def test_dispatch_submissions_permanent_failure_is_not_retried(self, mock_put, mock_sleep, car_service, permanent):
+        mock_put.side_effect = self._respond_with(permanent, 200)
+
+        result = car_service.dispatch_submissions(self.submissions)
+
+        assert result == []
+        assert mock_put.call_count == 1
+        mock_sleep.assert_not_called()
+
+    def test_dispatch_submissions_signs_every_attempt_afresh(self, mock_put, mock_sleep, car_service):
+        mock_put.side_effect = self._respond_with(429, 503, 200)
+
+        with patch("mavedb.lib.clingen.services.time.time", side_effect=itertools.count(1_700_000_000, 5)):
+            car_service.dispatch_submissions(self.submissions)
+
+        signatures = [parse_qs(urlparse(call.kwargs["url"]).query) for call in mock_put.call_args_list]
+        assert len(signatures) == 3
+        assert len({signature["gbTime"][0] for signature in signatures}) == 3
+        assert len({signature["gbToken"][0] for signature in signatures}) == 3
+
+    @pytest.mark.parametrize(
+        "failure",
+        [429, 400, requests.exceptions.ConnectionError],
+        ids=["rate_limited", "client_error", "connection_error"],
+    )
+    def test_dispatch_submissions_failure_logs_contain_no_signed_query_string(
+        self, mock_put, mock_sleep, car_service, caplog, failure
+    ):
+        mock_put.side_effect = self._respond_with(*[failure] * CAR_SUBMISSION_MAX_ATTEMPTS)
+
+        with caplog.at_level(logging.DEBUG), logging_context_scope() as ctx:
+            result = car_service.dispatch_submissions(self.submissions)
+
+        assert result == []
+        assert ctx.get("captured_exception_info"), "the failure should still be recorded"
+        logged = "\n".join([caplog.text, str(ctx.get("captured_exceptions")), str(ctx.get("captured_exception_info"))])
+        assert "gbToken" not in logged
+        assert "gbTime" not in logged
