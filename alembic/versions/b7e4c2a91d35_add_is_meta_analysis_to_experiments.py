@@ -24,6 +24,9 @@ depends_on = None
 
 def upgrade():
     op.add_column("experiments", sa.Column("is_meta_analysis", sa.Boolean(), nullable=False, server_default="false"))
+    # In one transaction with 7cb486bb2989, which rewrites experiments, this UPDATE queues the deferred key's check
+    # on every public row it touches, and CREATE INDEX refuses a table with checks pending.
+    op.execute("SET CONSTRAINTS fk_experiments_public_experiment_set IMMEDIATE")
     op.execute(
         """
         UPDATE experiments e SET is_meta_analysis = true
@@ -34,6 +37,7 @@ def upgrade():
         )
         """
     )
+    op.execute("SET CONSTRAINTS fk_experiments_public_experiment_set DEFERRED")
     op.create_index(
         "ix_experiments_meta_analysis_experiment_set_id",
         "experiments",
