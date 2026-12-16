@@ -89,10 +89,7 @@ def _privileges_of(conn: Connection, *roles: str) -> Iterator[None]:
         for role in roles
         if not conn.execute(text("SELECT pg_has_role(current_user, :role, 'USAGE')"), {"role": role}).scalar_one()
     ]
-    if (
-        borrowed
-        and not conn.execute(text("SELECT rolcreaterole FROM pg_roles WHERE rolname = current_user")).scalar_one()
-    ):
+    if borrowed and not _can_borrow(conn):
         raise RuntimeError(f"This step needs the privileges of {borrowed}. Run it as the master user.")
     for role in borrowed:
         _execute(conn, f"GRANT {role} TO current_user")
@@ -105,6 +102,12 @@ def _privileges_of(conn: Connection, *roles: str) -> Iterator[None]:
         _give_back(conn, borrowed)
         raise
     _give_back(conn, borrowed)
+
+
+def _can_borrow(conn: Connection) -> bool:
+    return conn.execute(
+        text("SELECT rolsuper OR rolcreaterole FROM pg_roles WHERE rolname = current_user")
+    ).scalar_one()
 
 
 def _give_back(conn: Connection, borrowed: list[str]) -> None:
@@ -300,25 +303,38 @@ def _database_is_set_up(conn: Connection) -> bool:
     ).scalar_one()
 
 
-def apply_grants(conn: Connection) -> None:
-    """Part 3: ownership and grants. ``alembic/env.py`` runs this after every upgrade; the test template runs it too.
+def _api_owns_objects(conn: Connection) -> bool:
+    """Return whether the api role owns anything in this database, outside its sessions' temporary schemas."""
+    return conn.execute(
+        text(
+            "SELECT EXISTS (SELECT FROM pg_shdepend d JOIN pg_database db ON db.oid = d.dbid "
+            "WHERE db.datname = current_database() AND d.deptype = 'o' "
+            "AND d.refobjid = (SELECT oid FROM pg_roles WHERE rolname = :role) "
+            # A temporary object goes when its session ends, and REASSIGN OWNED can't usefully move it.
+            "AND NOT coalesce((SELECT n.nspname ~ '^pg_(toast_)?temp_' FROM pg_namespace n WHERE n.oid = "
+            "CASE d.classid WHEN 'pg_class'::regclass THEN (SELECT relnamespace FROM pg_class WHERE oid = d.objid) "
+            "WHEN 'pg_proc'::regclass THEN (SELECT pronamespace FROM pg_proc WHERE oid = d.objid) END), false))"
+        ),
+        {"role": API_ROLE},
+    ).scalar_one()
 
-    Moving ownership away from the api is needed once per database and does nothing afterwards. It needs the
-    master user, and it locks each table exclusively, so set ``lock_timeout`` on the connection before calling
-    this against a live database.
 
-    Raises:
-        RuntimeError: If part 2 hasn't run on this database, if the roles differ from what parts 1 and 2 set up,
-            if anything in the schema belongs to a role other than the owner, or if the api role owns a database. ``REASSIGN OWNED`` would move that database too, which for the
-            mapper's ``gene_normalizer`` database changes what its login may do. Change each such database's
-            owner by hand first.
+def grant_problems(conn: Connection) -> list[str]:
+    """Return what would make ``apply_grants`` refuse on this connection, as sentences without a full stop.
+
+    ``alembic/env.py`` asks before the first migration, so an upgrade that can't finish stops in seconds and
+    not after its longest backfill. A migration can still add an object ``apply_grants`` refuses.
+
+    The api role owning a database is one: ``REASSIGN OWNED`` would move that database too, which for the
+    mapper's ``gene_normalizer`` database changes what its login may do. Change each such database's owner by
+    hand first.
     """
     if not _database_is_set_up(conn):
-        raise RuntimeError(f"This database has no roles set up. {SETUP_HINT}")
+        return [f"This database has no roles set up. {SETUP_HINT.rstrip('.')}"]
 
     problems = role_problems(conn) + schema_privilege_problems(conn)
     if problems:
-        raise RuntimeError(f"The roles aren't as the bootstrap sets them up: {'; '.join(problems)}. {SETUP_HINT}")
+        return [f"The roles aren't as the bootstrap sets them up: {'; '.join(problems)}. {SETUP_HINT.rstrip('.')}"]
 
     owned_databases = list(
         conn.execute(
@@ -327,16 +343,45 @@ def apply_grants(conn: Connection) -> None:
         ).scalars()
     )
     if owned_databases:
-        raise RuntimeError(f"{API_ROLE} owns databases {owned_databases}; change their owner before running this.")
+        return [f"{API_ROLE} owns databases {owned_databases}; change their owner before running this"]
 
-    api_owns_objects = conn.execute(
-        text(
-            "SELECT EXISTS (SELECT FROM pg_shdepend d JOIN pg_database db ON db.oid = d.dbid "
-            "WHERE db.datname = current_database() AND d.deptype = 'o' "
-            "AND d.refobjid = (SELECT oid FROM pg_roles WHERE rolname = :role))"
-        ),
-        {"role": API_ROLE},
-    ).scalar_one()
+    api_owns_objects = _api_owns_objects(conn)
+    if (
+        api_owns_objects
+        and not _can_borrow(conn)
+        and not conn.execute(text("SELECT pg_has_role(current_user, :role, 'USAGE')"), {"role": API_ROLE}).scalar_one()
+    ):
+        return [f"{API_ROLE} owns objects here, and moving them to {OWNER_ROLE} needs the master user"]
+
+    strays = [
+        stray
+        for stray in _objects_not_owned_by_the_owner(conn)
+        if not (api_owns_objects and stray.endswith(f"(owned by {API_ROLE})"))
+    ]
+    if strays:
+        return [
+            f"These belong to a role other than {OWNER_ROLE}: {'; '.join(strays)}. Change their owner by hand, "
+            "or drop them, and run this again"
+        ]
+    return []
+
+
+def apply_grants(conn: Connection) -> None:
+    """Part 3: ownership and grants. ``alembic/env.py`` runs this after every upgrade; the test template runs it too.
+
+    Moving ownership away from the api is needed once per database and does nothing afterwards. It needs the
+    master user, and it locks each table exclusively, so set ``lock_timeout`` on the connection before calling
+    this against a live database.
+
+    Raises:
+        RuntimeError: For anything ``grant_problems`` reports, or if a migration left something in the schema
+            that belongs to a role other than the owner.
+    """
+    problems = grant_problems(conn)
+    if problems:
+        raise RuntimeError(f"{'; '.join(problems)}.")
+
+    api_owns_objects = _api_owns_objects(conn)
 
     with _privileges_of(conn, OWNER_ROLE, *([API_ROLE] if api_owns_objects else [])):
         if api_owns_objects:

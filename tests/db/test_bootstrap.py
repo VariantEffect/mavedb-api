@@ -16,7 +16,14 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 from mavedb.db import bootstrap
-from mavedb.db.bootstrap import apply_grants, bootstrap_cluster, bootstrap_database, role_problems, setup
+from mavedb.db.bootstrap import (
+    apply_grants,
+    bootstrap_cluster,
+    bootstrap_database,
+    grant_problems,
+    role_problems,
+    setup,
+)
 from mavedb.db.policy_snapshot import SNAPSHOT_PATH, render_policy_snapshot
 from mavedb.db.rls import (
     API_ROLE,
@@ -361,6 +368,41 @@ class TestBootstrapParts:
             ).all()
             assert [tuple(row) for row in owners] == [("licenses", OWNER_ROLE), ("licenses_id_seq", OWNER_ROLE)]
             assert _has_privileges(conn, fresh_api_role, "licenses", sorted(TABLE_PRIVILEGES))
+        engine.dispose()
+
+    def test_grant_problems_api_owned_table_as_a_login_that_cannot_move_it_is_reported(
+        self, postgresql, fresh_database, fresh_api_role
+    ):
+        # What `alembic upgrade` asks before its first migration: mavedb_migrate can't move the api's objects.
+        engine = create_engine(_url(postgresql, fresh_database()), poolclass=NullPool)
+        with engine.begin() as conn:
+            setup(conn)
+            conn.execute(text("CREATE TABLE licenses (id serial PRIMARY KEY)"))
+            conn.execute(text(f"ALTER TABLE licenses OWNER TO {fresh_api_role}"))
+
+        with engine.begin() as conn:
+            assert grant_problems(conn) == []
+            conn.execute(text(f"SET LOCAL ROLE {MIGRATE_ROLE}"))
+            assert grant_problems(conn) == [
+                f"{fresh_api_role} owns objects here, and moving them to {OWNER_ROLE} needs the master user"
+            ]
+        engine.dispose()
+
+    def test_grant_problems_api_session_function_is_not_an_owned_object(
+        self, postgresql, fresh_database, fresh_api_role
+    ):
+        # A person acting as a user on the api's login keeps a pg_temp function for as long as they're connected.
+        engine = create_engine(_url(postgresql, fresh_database()), poolclass=NullPool)
+        with engine.begin() as conn:
+            setup(conn)
+
+        with engine.connect() as session, engine.begin() as conn:
+            session.execute(text(f"SET ROLE {fresh_api_role}"))
+            session.execute(text("CREATE FUNCTION pg_temp.act() RETURNS integer LANGUAGE sql AS 'SELECT 1'"))
+            session.commit()
+
+            conn.execute(text(f"SET LOCAL ROLE {MIGRATE_ROLE}"))
+            assert grant_problems(conn) == []
         engine.dispose()
 
     def test_apply_grants_leaves_exactly_the_listed_grants(self, postgresql, fresh_database, fresh_api_role):
