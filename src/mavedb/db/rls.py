@@ -146,13 +146,6 @@ RELATIONS: dict[str, Relation] = {
     "v_variant_annotations": WORKER_ONLY,
     # Alembic's record of the schema's revision. Only migrations, running as the owner, read or write it.
     "alembic_version": UNGRANTED,
-    # Unmodelled tables left over in production, which nothing reads. Dropped by #829.
-    "mavedb_ldh_records": UNGRANTED,
-    "mavedb_ldh_records_audit": UNGRANTED,
-    "mavedb_staging_mapped_clinvar_allele_ids_1": UNGRANTED,
-    "mavedb_staging_mapped_variants_clinical_controls": UNGRANTED,
-    "variants_to_sync": UNGRANTED,
-    "vep_functional_consequence_archive": UNGRANTED,
 }
 
 
