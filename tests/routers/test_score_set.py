@@ -2978,6 +2978,49 @@ def test_meta_analysis_multiple_experiment_sets_does_not_reuse_other_users_priva
     assert private_experiment_record.experiment_set.urn == private_experiment["experimentSetUrn"]
 
 
+def _published_score_set(client, session, data_provider, data_files):
+    experiment = create_experiment(client)
+    score_set = create_seq_score_set(client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+    with patch.object(arq.ArqRedis, "enqueue_job", return_value=None):
+        return publish_score_set(client, score_set["urn"])
+
+
+def _experiment_exists(session, urn: str) -> bool:
+    return session.scalar(select(ExperimentDbModel).where(ExperimentDbModel.urn == urn)) is not None
+
+
+def test_delete_score_set_last_meta_analysis_deletes_its_experiment_and_frees_the_set(
+    owner_client, session, data_provider, data_files
+):
+    published = _published_score_set(owner_client, session, data_provider, data_files)
+    update = {"title": "Meta Analysis", "metaAnalyzesScoreSetUrns": [published["urn"]]}
+    meta = create_seq_score_set(owner_client, None, update=update)
+
+    assert owner_client.delete(f"/api/v1/score-sets/{meta['urn']}").status_code == 200
+
+    assert not _experiment_exists(session, meta["experiment"]["urn"])
+    assert _experiment_exists(session, published["experiment"]["urn"])
+    create_seq_score_set(owner_client, None, update=update)
+
+
+def test_delete_score_set_meta_analysis_keeps_the_experiment_another_score_set_uses(
+    owner_client, make_contributor, session, data_provider, data_files
+):
+    published = _published_score_set(owner_client, session, data_provider, data_files)
+    update = {"title": "Meta Analysis", "metaAnalyzesScoreSetUrns": [published["urn"]]}
+    meta = create_seq_score_set(owner_client, None, update=update)
+    contributor_client = make_contributor(meta["experiment"]["urn"], ExperimentDbModel)
+    make_contributor(meta["urn"], ScoreSetDbModel)
+    other_meta = create_seq_score_set(contributor_client, None, update=update)
+    assert other_meta["experiment"]["urn"] == meta["experiment"]["urn"]
+
+    assert owner_client.delete(f"/api/v1/score-sets/{meta['urn']}").status_code == 200
+
+    assert _experiment_exists(session, meta["experiment"]["urn"])
+    assert contributor_client.get(f"/api/v1/score-sets/{other_meta['urn']}").status_code == 200
+
+
 def test_meta_analysis_joins_other_users_published_meta_analysis_experiment(
     owner_client, outsider_client, session, data_provider, data_files
 ):

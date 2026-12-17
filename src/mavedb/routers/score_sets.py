@@ -20,7 +20,7 @@ from fastapi.responses import StreamingResponse
 from ga4gh.va_spec.acmg_2015 import VariantPathogenicityStatement
 from ga4gh.va_spec.base.core import ExperimentalVariantFunctionalImpactStudyResult, Statement
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import or_, select
+from sqlalchemy import exists, or_, select
 from sqlalchemy.exc import IntegrityError, MultipleResultsFound
 from sqlalchemy.orm import Session
 from starlette.datastructures import FormData
@@ -2885,7 +2885,21 @@ def delete_score_set(
 
     assert_permission(user_data, item, Action.DELETE)
 
+    experiment = item.experiment
     db.delete(item)
+
+    # A meta-analysis experiment only holds meta-analyses, and an experiment set holds at most one, so an empty one
+    # would refuse the set's next meta-analysis (ix_experiments_meta_analysis_experiment_set_id).
+    if experiment.is_meta_analysis:
+        db.flush()
+        if not db.scalar(select(exists().where(ScoreSet.experiment_id == experiment.id))):
+            try:
+                with db.begin_nested():
+                    db.delete(experiment)
+            except IntegrityError:
+                # A score set this caller can't see still belongs to it, so it isn't empty.
+                pass
+
     db.commit()
 
 
