@@ -44,7 +44,7 @@ Ownership and grants aren't in the baseline. The role bootstrap's grants step ap
 
 ## Roles
 
-Migrations run as `mavedb_migrate`, which runs as `mavedb_owner`, so every object a migration creates belongs to the owner. Every upgrade, downgrade or stamp then runs the bootstrap's grants step in the same transaction (`alembic/env.py`). It revokes every grant on the owner's tables, views, sequences and functions, and grants exactly what `src/mavedb/db/rls.py` lists, so the grants never depend on the migration history, and a squash can't lose one.
+Migrations run as `mavedb_migrate`, which runs as `mavedb_owner`, so every object a migration creates belongs to the owner. Every upgrade, downgrade or stamp then runs the bootstrap's grants step in the same transaction (`alembic/env.py`). It revokes every grant to `PUBLIC`, `mavedb_api` and `mavedb_worker` on the owner's tables, views, sequences and functions, and grants exactly what `src/mavedb/db/rls.py` lists, so the grants never depend on the migration history, and a squash can't lose one.
 
 So a migration never grants or revokes (`bin/check-migrations` refuses it). A new table, view or function gets no privileges until it has an entry in `rls.py`, which also says whether row-level security decides which rows the api sees. CI fails while anything in the schema has no entry.
 

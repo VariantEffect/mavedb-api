@@ -1,9 +1,9 @@
 """Database timeouts for the API.
 
-The API sets its limits on each connection it opens, so scripts and migrations, which share the same login
-and legitimately run long statements, are unaffected. Prod connects to RDS directly; behind RDS
-Proxy these session-level ``SET``s would pin every connection and belong on the login instead. The worker has
-a login of its own, so its limit is set on the login (``mavedb.db.bootstrap``).
+The API sets its limits on each connection it opens (``server_main``). Scripts and migrations don't apply them,
+since they legitimately run long statements. Prod connects to RDS directly; behind RDS Proxy these
+session-level ``SET``s would pin every connection and belong on the api's login instead, as the worker's limit
+is set on its login (``mavedb.db.bootstrap``).
 """
 
 import logging

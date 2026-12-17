@@ -15,8 +15,9 @@ reads after reverse translation (#832). This column lets the policy skip it.
 Both functions are plain, not ``SECURITY DEFINER``. They run as whoever writes the link or publishes, who can see
 the alleles involved.
 
-The backfill updates about 1.5M rows in production. It takes row locks only, so reads go on, but stop the worker
-during the deploy so it doesn't wait on them.
+The backfill updates about 1.5M rows in production. Alembic runs the whole upgrade in one transaction, so the
+``ADD COLUMN`` holds an exclusive lock on ``alleles`` until the upgrade commits and nothing can read it meanwhile.
+Run the upgrade in a maintenance window, with the worker stopped.
 
 Revision ID: d7fa05b8c196
 Revises: c6e9f4a7b085
