@@ -524,6 +524,20 @@ class TestBootstrapParts:
             assert "unlisted" not in _grants(conn, FUNCTION_GRANTS)
         engine.dispose()
 
+    def test_bootstrap_database_scratch_schema_usable_by_owner_only(self, postgresql, fresh_database, fresh_api_role):
+        engine = create_engine(_url(postgresql, fresh_database()), poolclass=NullPool)
+        with engine.begin() as conn:
+            setup(conn)
+            usable = {
+                role: conn.execute(
+                    text("SELECT has_schema_privilege(:role, 'scratch', 'USAGE')"), {"role": role}
+                ).scalar_one()
+                for role in (OWNER_ROLE, fresh_api_role, WORKER_ROLE)
+            }
+        engine.dispose()
+
+        assert usable == {OWNER_ROLE: True, fresh_api_role: False, WORKER_ROLE: False}
+
     def test_apply_grants_api_role_owning_a_database_raises(self, postgresql, fresh_database, fresh_api_role):
         engine = create_engine(_url(postgresql, fresh_database()), poolclass=NullPool)
         with engine.begin() as conn:

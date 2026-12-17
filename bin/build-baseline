@@ -42,6 +42,8 @@ def schema_sql(conninfo: str) -> str:
         "--no-owner",
         "--no-privileges",
         "--exclude-table=public.alembic_version",
+        # Tables made by hand, which aren't MaveDB's schema.
+        "--exclude-schema=scratch",
     )
     return "\n".join(line for line in dump.splitlines() if not line.startswith(DROPPED_PREFIXES))
 

@@ -4,8 +4,8 @@ Three parts, each safe to re-run, and none of which sets or changes a password:
 
 1. ``bootstrap_cluster``: once per cluster, as the master user. Creates the roles and their settings, then
    refuses to go on if any role has privileges the design doesn't give it.
-2. ``bootstrap_database``: once per database, as the master user. Schema grants, and new functions closed to
-   ``PUBLIC``.
+2. ``bootstrap_database``: once per database, as the master user. Schema grants, new functions closed to
+   ``PUBLIC``, and the ``scratch`` schema for tables made by hand.
 3. ``apply_grants``: after every migration. ``alembic/env.py`` runs it at the end of every upgrade, in the same
    transaction. Moves anything the api owns to the owner, revokes every grant on the owner's relations,
    sequences and functions, then grants exactly what ``mavedb.db.rls`` lists.
@@ -44,6 +44,10 @@ logger = logging.getLogger(__name__)
 # legitimately run long statements and idle in transactions, so this is its only limit. Change it here and run
 # `bootstrap_roles setup` again; a worker picks it up on its next connection.
 WORKER_LOCK_TIMEOUT = "60s"
+
+# Where tables made by hand live. The registry and the RLS checks cover only ``public``, and neither the api nor
+# the worker is granted anything here.
+SCRATCH_SCHEMA = "scratch"
 
 SETUP_HINT = "Run `python -m mavedb.scripts.bootstrap_roles setup` against this database as the master user."
 
@@ -266,7 +270,8 @@ def schema_privilege_problems(conn: Connection) -> list[str]:
 
 
 def bootstrap_database(conn: Connection) -> None:
-    """Part 2: schema grants, and new functions closed to ``PUBLIC``. Run once per database as the master user.
+    """Part 2: schema grants, new functions closed to ``PUBLIC``, and the scratch schema. Run once per database
+    as the master user.
 
     These belong to each database, not the cluster. A database cloned from a template inherits them.
 
@@ -280,6 +285,9 @@ def bootstrap_database(conn: Connection) -> None:
         # Postgres lets PUBLIC execute every new function. A SECURITY DEFINER function runs as its owner, so
         # until part 3 ran, a new one would lend the owner's privileges to any caller.
         _execute(conn, f"ALTER DEFAULT PRIVILEGES FOR ROLE {OWNER_ROLE} REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC")
+
+    _execute(conn, f"CREATE SCHEMA IF NOT EXISTS {SCRATCH_SCHEMA}")
+    _execute(conn, f"GRANT CREATE, USAGE ON SCHEMA {SCRATCH_SCHEMA} TO {OWNER_ROLE}")
 
     problems = schema_privilege_problems(conn)
     if problems:
