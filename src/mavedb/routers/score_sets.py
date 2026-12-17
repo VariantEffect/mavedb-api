@@ -252,6 +252,8 @@ def enqueue_variant_creation(
 class ScoreSetUpdateResult(TypedDict):
     item: ScoreSet
     should_create_variants: bool
+    # Set when the caller removed themselves and can no longer read the score set; the route returns it as is.
+    response: Optional[score_set.ScoreSet]
 
 
 def score_set_update(
@@ -261,6 +263,7 @@ def score_set_update(
     item_update: score_set.ScoreSetUpdateAllOptional,
     exclude_unset: bool = False,
     user_data: UserData,
+    principal: Principal,
     existing_item: Optional[ScoreSet] = None,
 ) -> ScoreSetUpdateResult:
     logger.info(msg="Updating score set.", extra=logging_context())
@@ -336,12 +339,15 @@ def score_set_update(
             ScoreSetPublicationIdentifierAssociation, primary=primary_keys, secondary=secondary_keys
         )
 
+    contributors: Optional[list[Contributor]] = None
     if "contributors" in item_update_dict:
         try:
             contributors = [
-                ContributorCreate(**contributor) for contributor in item_update_dict.get("contributors") or []
+                find_or_create_contributor(db, contributor.orcid_id)
+                for contributor in (
+                    ContributorCreate(**contributor) for contributor in item_update_dict.get("contributors") or []
+                )
             ]
-            item.contributors = [find_or_create_contributor(db, contributor.orcid_id) for contributor in contributors]
         except NonexistentOrcidUserError as e:
             logger.error(msg="Could not find ORCID user with the provided user ID.", extra=logging_context())
             raise HTTPException(status_code=404, detail=str(e))
@@ -457,11 +463,23 @@ def score_set_update(
         logger.debug(msg="Skipped score range and target gene update. Score set is published.", extra=logging_context())
 
     db.add(item)
+    # A contributor can drop themselves from the score set, and once that's written RLS hides the score set and
+    # what it owns from them. Write everything else first, and build their response while they can still read it.
+    db.flush()
+    if contributors is not None:
+        item.contributors = contributors
+    save_to_logging_context({"updated_resource": item.urn})
+
+    if not has_permission(user_data, item, Action.READ).permitted:
+        if should_create_variants:
+            assert_permission(user_data, item, Action.SET_SCORES)
+        response = _score_set_response(item, principal)
+        db.commit()
+        return {"item": item, "should_create_variants": False, "response": response}
+
     db.commit()
     db.refresh(item)
-
-    save_to_logging_context({"updated_resource": item.urn})
-    return {"item": item, "should_create_variants": should_create_variants}
+    return {"item": item, "should_create_variants": should_create_variants, "response": None}
 
 
 class ParseScoreSetUpdate(TypedDict):
@@ -2686,8 +2704,11 @@ def _update_score_set_with_variants(
         item_update=item_update_partial,
         exclude_unset=True,
         user_data=user_data,
+        principal=principal,
         existing_item=existing_item,
     )
+    if itemUpdateResult["response"] is not None:
+        return itemUpdateResult["response"]
     updatedItem = itemUpdateResult["item"]
     should_create_variants = itemUpdateResult.get("should_create_variants", False)
 
@@ -2772,8 +2793,10 @@ def update_score_set(
     # is converted to instance of ScoreSetUpdateAllOptional to match expected input of score_set_update function
     score_set_update_item = score_set.ScoreSetUpdateAllOptional.model_validate(item_update.model_dump())
     itemUpdateResult = score_set_update(
-        db=db, urn=urn, item_update=score_set_update_item, exclude_unset=False, user_data=user_data
+        db=db, urn=urn, item_update=score_set_update_item, exclude_unset=False, user_data=user_data, principal=principal
     )
+    if itemUpdateResult["response"] is not None:
+        return itemUpdateResult["response"]
     updatedItem = itemUpdateResult["item"]
     should_create_variants = itemUpdateResult["should_create_variants"]
 

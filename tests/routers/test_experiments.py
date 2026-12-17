@@ -1141,6 +1141,20 @@ def test_update_experiment_score_set_contributor_not_on_experiment_is_refused(ow
     assert owner_client.get(f"/api/v1/experiments/{experiment['urn']}").json()["title"] == experiment["title"]
 
 
+def test_update_experiment_contributor_removes_themselves_answers_then_hides_it(owner_client, make_contributor):
+    experiment = create_experiment(owner_client)
+    contributor_client = make_contributor(experiment["urn"], ExperimentDbModel)
+    payload = deepcopy(experiment)
+    payload["contributors"] = []
+
+    response = contributor_client.put(f"/api/v1/experiments/{experiment['urn']}", json=payload)
+
+    assert response.status_code == 200
+    assert response.json()["contributors"] == []
+    assert contributor_client.get(f"/api/v1/experiments/{experiment['urn']}").status_code == 404
+    assert owner_client.get(f"/api/v1/experiments/{experiment['urn']}").json()["contributors"] == []
+
+
 def test_can_add_two_contributors(session, client, setup_router_db):
     experiment = create_experiment(client)
     change_ownership(session, experiment["urn"], ExperimentDbModel)

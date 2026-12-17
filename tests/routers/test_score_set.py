@@ -1007,6 +1007,31 @@ def test_anonymous_user_cannot_get_user_private_score_set(anonymous_client, sess
     assert f"score set with URN '{score_set['urn']}' not found" in response_data["detail"]
 
 
+def _remove_all_contributors(contributor_client, score_set, experiment_urn, via):
+    if via == "put":
+        payload = deepcopy(TEST_MINIMAL_SEQ_SCORESET)
+        payload.update({"experimentUrn": experiment_urn, "contributors": []})
+        return contributor_client.put(f"/api/v1/score-sets/{score_set['urn']}", json=payload)
+    return contributor_client.patch(
+        f"/api/v1/score-sets-with-variants/{score_set['urn']}", data={"contributors": json.dumps([])}
+    )
+
+
+@pytest.mark.parametrize("via", ["put", "patch"], ids=["put", "patch"])
+def test_update_score_set_contributor_removes_themselves_answers_then_hides_it(owner_client, make_contributor, via):
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    contributor_client = make_contributor(score_set["urn"], ScoreSetDbModel)
+
+    response = _remove_all_contributors(contributor_client, score_set, experiment["urn"], via)
+
+    assert response.status_code == 200
+    assert response.json()["urn"] == score_set["urn"]
+    assert response.json()["contributors"] == []
+    assert contributor_client.get(f"/api/v1/score-sets/{score_set['urn']}").status_code == 404
+    assert owner_client.get(f"/api/v1/score-sets/{score_set['urn']}").json()["contributors"] == []
+
+
 def test_contributor_can_get_other_users_private_score_set(session, client, setup_router_db):
     experiment = create_experiment(client)
     score_set = create_seq_score_set(client, experiment["urn"])
