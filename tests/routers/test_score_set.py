@@ -10,7 +10,7 @@ from copy import deepcopy
 from datetime import date, datetime, timezone
 from io import StringIO
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import jsonschema
 import pandas as pd
@@ -23,6 +23,7 @@ cdot = pytest.importorskip("cdot")
 fastapi = pytest.importorskip("fastapi")
 
 from mavedb.db.errors import ConnectionDropped
+from mavedb.db.timeouts import PUBLISH_STATEMENT_TIMEOUT_SECONDS
 from mavedb.lib.annotation.annotate import variant_study_result
 from mavedb.lib.annotation.exceptions import MappingDataDoesntExistException
 from mavedb.lib.csv import build_limiter
@@ -4515,6 +4516,20 @@ def test_csv_routes_raise_the_statement_timeout(session, data_provider, client, 
 
     assert response.status_code == 200
     allow_long_statements.assert_called_once()
+
+
+def test_publish_score_set_raises_the_statement_timeout(session, data_provider, client, setup_router_db, data_files):
+    experiment = create_experiment(client)
+    score_set = create_seq_score_set(client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+
+    with (
+        patch.object(arq.ArqRedis, "enqueue_job", return_value=None),
+        patch("mavedb.routers.score_sets.allow_long_statements") as allow_long_statements,
+    ):
+        publish_score_set(client, score_set["urn"])
+
+    allow_long_statements.assert_called_once_with(ANY, PUBLISH_STATEMENT_TIMEOUT_SECONDS)
 
 
 @pytest.mark.parametrize("path", ["scores", "counts", "variants/data"])

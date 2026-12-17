@@ -23,6 +23,11 @@ API_STATEMENT_TIMEOUT_SECONDS = int(os.getenv("DB_STATEMENT_TIMEOUT_SECONDS", "3
 """The statement timeout in seconds for regular API queries."""
 CSV_STATEMENT_TIMEOUT_SECONDS = int(os.getenv("DB_CSV_STATEMENT_TIMEOUT_SECONDS", "45"))
 """The statement timeout in seconds for CSV exports."""
+# Publishing marks every allele the score set links as published (mavedb_mark_alleles_published_by_score_set), one
+# UPDATE that can pass the regular limit for the largest score sets. Below the load balancer's 60 s idle timeout.
+# TODO(#1071): Temporary. Make that marking fast, then delete this and its use in publish_score_set.
+PUBLISH_STATEMENT_TIMEOUT_SECONDS = 50
+"""The statement timeout in seconds for publishing a score set."""
 # Below the statement timeout, so API writes queued behind a worker's bulk write fail fast.
 API_LOCK_TIMEOUT_SECONDS = int(os.getenv("DB_LOCK_TIMEOUT_SECONDS", "5"))
 """The lock timeout in seconds for regular API queries."""
