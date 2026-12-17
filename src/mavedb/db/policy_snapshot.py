@@ -4,9 +4,6 @@ Policies live in migrations, so the current rule for a table is spread across th
 ``src/mavedb/db/policies.sql``, is the readable copy, generated from a database built by ``alembic upgrade
 head`` and never edited by hand. A test replays the migrations and fails when the committed file differs, so a
 change to a policy is reviewed as a diff of this file.
-
-The test schema is built from the models, which can't declare policies, so the test template loads this file
-to get them.
 """
 
 from pathlib import Path

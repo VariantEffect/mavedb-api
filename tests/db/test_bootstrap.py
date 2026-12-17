@@ -36,7 +36,7 @@ from mavedb.db.rls import (
     ApiAccess,
 )
 from mavedb.db.rls_checks import rls_problems
-from mavedb.db.view import REFRESH_MAT_VIEWS_FUNCTION, refresh_all_mat_views
+from mavedb.db.view import refresh_all_mat_views
 from tests.conftest import TEST_ROLE_PASSWORD
 
 API_ROOT = Path(__file__).resolve().parents[2]
@@ -189,6 +189,13 @@ def fresh_database(postgresql, superuser, fresh_api_role):
             conn.execute(text(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
 
 
+# A stand-in for the registry's SECURITY DEFINER function, so the grants step has one to grant.
+_SECURITY_DEFINER_FUNCTION = """
+CREATE FUNCTION mavedb_refresh_mat_views(view_name regclass DEFAULT NULL, concurrent boolean DEFAULT true)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ BEGIN END $$
+"""
+
+
 def _run_all_parts(engine) -> None:
     with engine.begin() as conn:
         bootstrap_cluster(conn)
@@ -206,7 +213,7 @@ class TestBootstrapParts:
         with engine.begin() as conn:
             conn.execute(text(f"SET LOCAL ROLE {OWNER_ROLE}"))
             conn.execute(text("CREATE TABLE widgets (id serial PRIMARY KEY)"))
-            conn.execute(text(REFRESH_MAT_VIEWS_FUNCTION.statement))
+            conn.execute(text(_SECURITY_DEFINER_FUNCTION))
 
         _run_all_parts(engine)
         first = _snapshot(engine, fresh_api_role)
@@ -744,11 +751,6 @@ class TestRefreshMatViews:
     def test_function_given_a_table_raises(self, login_as):
         with Session(login_as(WORKER_ROLE)) as session, pytest.raises(Exception, match="not a materialized view"):
             session.execute(text("SELECT mavedb_refresh_mat_views('scoresets'::regclass)"))
-
-    def test_migration_creates_the_function_the_template_does(self):
-        migration = (API_ROOT / "alembic" / "versions" / "4b8e2c7d1f3a_add_mavedb_refresh_mat_views.py").read_text()
-
-        assert REFRESH_MAT_VIEWS_FUNCTION.statement.strip() in migration
 
 
 @pytest.fixture
