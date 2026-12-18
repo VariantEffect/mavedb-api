@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from tests.helpers.util.annotation import AlleleSpec, GroupSpec, add_clinvar_control, seed_mapping_record
+from tests.helpers.util.publication import mark_published
 from tests.helpers.util.query_plan import captured_statements
 from tests.helpers.util.score_calibration import add_pathogenicity_calibration
 
@@ -36,6 +37,7 @@ from mavedb.models.mapping_record_allele import MappingRecordAllele
 from mavedb.models.projection_group import ProjectionGroup
 from mavedb.models.score_calibration import ScoreCalibration
 from mavedb.models.score_set import ScoreSet
+from mavedb.models.target_accession import TargetAccession
 from mavedb.models.target_gene import TargetGene
 from mavedb.models.variant import Variant
 from tests.helpers.constants import (
@@ -61,8 +63,7 @@ def _add_rangeless_calibration(db, score_set, urn, title):
     would be NA.
     """
     # A public calibration is only readable when its score set is too.
-    score_set.private = False
-    db.add(score_set)
+    mark_published(db, score_set)
 
     calibration = ScoreCalibration(
         score_set_id=score_set.id,
@@ -675,7 +676,14 @@ class TestGetVariantCsv:
 
     def test_provenance_columns(self, session, setup_lib_db_with_mapped_variant):
         variant = setup_lib_db_with_mapped_variant.variant
-        session.add(TargetGene(score_set_id=variant.score_set.id, name="PTEN", category="protein_coding"))
+        session.add(
+            TargetGene(
+                score_set_id=variant.score_set.id,
+                name="PTEN",
+                category="protein_coding",
+                target_accession=TargetAccession(accession="NM_000314.8"),
+            )
+        )
         session.commit()
 
         rows = _parse_csv(get_variant_csv(session, variant.urn))
@@ -1301,6 +1309,8 @@ class TestPrivateCalibrationsAreNotDisclosed:
         calibration = add_pathogenicity_calibration(
             session, variant.score_set, [variant], urn=CALIBRATION_URN_1, title="Unpublished Calibration"
         )
+        # A private calibration is never primary (#893).
+        calibration.primary = False
         calibration.private = True
         session.add(calibration)
         session.commit()

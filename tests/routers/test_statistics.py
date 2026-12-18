@@ -82,9 +82,9 @@ def setup_seq_scoreset(setup_router_db, session, data_provider, client, data_fil
         publish_score_set(client, unpublished_score_set["urn"])
         worker_queue.assert_called_once()
 
-    # Note that we have not created indexes for this view when it is generated via metadata. This differs
-    # from the database created via alembic, which does create indexes.
+    # Committed, or the refresh's lock blocks every request, which runs on its own connection.
     PublishedVariantsMV.refresh(session, False)
+    session.commit()
 
 
 def assert_statistic(desired_field_value, response):

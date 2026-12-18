@@ -65,12 +65,14 @@ class ScoreCalibration(Base):
 
     __table_args__ = (
         CheckConstraint("replaces_id IS NULL OR replaces_id <> id", name="ck_score_calibrations_replaces_other"),
+        # A primary calibration is always public, so finding one never needs to see private rows (#893).
+        CheckConstraint('NOT ("primary" AND private)', name="ck_score_calibrations_primary_is_public"),
     )
 
     id: Mapped[int] = Column(Integer, primary_key=True)
     urn = Column(String(64), nullable=True, default=generate_calibration_urn, unique=True, index=True)
 
-    score_set_id = Column(Integer, ForeignKey("scoresets.id"), nullable=False)
+    score_set_id = Column(Integer, ForeignKey("scoresets.id"), index=True, nullable=False)
     score_set: Mapped["ScoreSet"] = relationship("ScoreSet", back_populates="score_calibrations")
 
     title = Column(String, nullable=False)

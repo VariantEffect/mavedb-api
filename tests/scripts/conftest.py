@@ -35,6 +35,7 @@ from tests.helpers.constants import (
     TEST_VALID_POST_MAPPED_VRS_ALLELE_VRS2_X,
 )
 from tests.helpers.util.annotation import AlleleSpec, seed_mapping_record
+from tests.helpers.util.publication import mark_published
 
 try:
     from .conftest_optional import *  # noqa: F401, F403
@@ -177,11 +178,12 @@ def make_score_set(session, sample_experiment, sample_user, sample_license):
             experiment=sample_experiment,
             created_by=sample_user,
             license=sample_license,
-            published_date=date(2024, 1, 1) if published else None,
             num_variants=num_variants,
             target_genes=target_genes,
         )
         session.add(score_set)
+        if published:
+            mark_published(session, score_set)
         session.commit()
         return score_set
 
@@ -247,6 +249,7 @@ def dump_experiment(session, sample_user):
         extra_metadata={},
         created_by=sample_user,
         modified_by=sample_user,
+        private=False,
         published_date=date(2024, 1, 1),
         urn="urn:mavedb:00000001",
     )
@@ -262,6 +265,7 @@ def dump_experiment(session, sample_user):
         experiment_set=experiment_set,
         created_by=sample_user,
         modified_by=sample_user,
+        private=False,
         published_date=date(2024, 1, 1),
         urn="urn:mavedb:00000001-a",
     )

@@ -19,7 +19,7 @@ The MaveDB API is a FastAPI app plus an ARQ/Redis worker over PostgreSQL. The we
 | Targeted tests | `bin/t tests/routers/test_score_set.py -k publish` |
 | What PR CI runs | `bin/t tests/ -n logical -m "not network and not slow"` |
 | Format | `poetry run ruff format` |
-| Migrations | `poetry run alembic upgrade head` |
+| Migrations (local) | `docker compose -f docker-compose-dev.yml run --rm db-setup` (runs `alembic upgrade head` as `mavedb_migrate`) |
 | Operator scripts | `poetry run python -m mavedb.scripts.<name>` (dry run unless `--commit`) |
 
 - Run `bin/check` after every edit. It takes seconds.
