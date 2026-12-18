@@ -33,12 +33,15 @@ class Allele(Base):
     clingen_allele_id = Column(String, nullable=True)
     post_mapped: Mapped[Optional[Any]] = Column(JSONB(none_as_null=True), nullable=True)
 
-    # When a public score set first linked this allele, set by database triggers and never cleared (#809). The
-    # RLS policy shows a set allele to everyone without checking its links.
+    # Visibility state, not allele content. It's on this row only so the RLS policy can skip the join to the links;
+    # a separate table would bring that join back.
     first_published_at: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    """When a public score set first linked this allele (#809). Set by a database trigger or the publish pipeline and
+    never cleared; the RLS policy shows a set allele to everyone without checking its links."""
 
     created_at: Mapped[date] = Column(Date, nullable=False, default=date.today)
     updated_at: Mapped[date] = Column(Date, nullable=False, default=date.today, onupdate=date.today)
+    """When the allele's content last changed. Derived columns such as first_published_at are ignored."""
 
     @hybrid_property
     def transcript(self) -> str:

@@ -27,7 +27,7 @@ from starlette.datastructures import FormData
 
 from mavedb import deps
 from mavedb.data_providers.services import CSV_UPLOAD_S3_BUCKET_NAME, s3_client
-from mavedb.db.timeouts import PUBLISH_STATEMENT_TIMEOUT_SECONDS, allow_long_statements
+from mavedb.db.timeouts import allow_long_statements
 from mavedb.lib.alleles import with_chunk_inputs
 from mavedb.lib.annotation.annotate import (
     variant_functional_impact_statement,
@@ -2970,8 +2970,6 @@ def publish_score_set(
             detail="cannot publish score set without variant scores",
         )
 
-    # TODO(#1071): Temporary, until marking the score set's alleles as published is fast.
-    allow_long_statements(db, PUBLISH_STATEMENT_TIMEOUT_SECONDS)
     # Autoflush can write the new URNs at any query below, so a collision may surface before the commit.
     try:
         published_date = date.today()

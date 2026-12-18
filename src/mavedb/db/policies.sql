@@ -19,21 +19,6 @@ BEGIN
 END
 $function$;
 
-CREATE OR REPLACE FUNCTION public.mavedb_mark_alleles_published_by_score_set()
- RETURNS trigger
- LANGUAGE plpgsql
-AS $function$
-BEGIN
-    UPDATE alleles a
-       SET first_published_at = coalesce(NEW.published_date, current_date)
-      FROM mapping_record_alleles m
-     WHERE m.score_set_id = NEW.id
-       AND a.id = m.allele_id
-       AND a.first_published_at IS NULL;
-    RETURN NULL;
-END
-$function$;
-
 CREATE OR REPLACE FUNCTION public.mavedb_roles()
  RETURNS text[]
  LANGUAGE sql
@@ -47,7 +32,6 @@ CREATE OR REPLACE FUNCTION public.mavedb_user_id()
 AS $function$ SELECT nullif(current_setting('app.user_id', true), '')::integer $function$;
 
 CREATE TRIGGER mapping_record_alleles_mark_alleles_published AFTER INSERT ON public.mapping_record_alleles REFERENCING NEW TABLE AS new_links FOR EACH STATEMENT EXECUTE FUNCTION mavedb_mark_alleles_published_by_links();
-CREATE TRIGGER scoresets_mark_alleles_published AFTER UPDATE OF private ON public.scoresets FOR EACH ROW WHEN ((old.private AND (NOT new.private))) EXECUTE FUNCTION mavedb_mark_alleles_published_by_score_set();
 
 -- alleles: row-level security not enabled
 CREATE POLICY alleles_rule ON alleles AS PERMISSIVE FOR ALL TO public

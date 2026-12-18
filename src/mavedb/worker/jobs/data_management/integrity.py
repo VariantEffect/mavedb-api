@@ -23,10 +23,10 @@ DRIFT_IDS_REPORTED = 20
 async def check_allele_first_published_at(ctx: dict, job_id: int, job_manager: JobManager) -> JobExecutionOutcome:
     """Fail, and so alert Slack, when an allele's ``first_published_at`` disagrees with its links.
 
-    Triggers keep the column in step, but anything that skips them can break it: a data-only restore with
-    triggers disabled, ``session_replication_role = replica``, or a hand-written ``UPDATE``. One set too early
-    shows everyone an allele only private score sets produced, so this runs on a schedule rather than when someone
-    remembers to.
+    A trigger and the publish pipeline keep the column in step, but anything that skips them can break it: a
+    data-only restore with triggers disabled, ``session_replication_role = replica``, a hand-written ``UPDATE``,
+    or a publish pipeline that failed. One set too early shows everyone an allele only private score sets
+    produced, so this runs on a schedule rather than when someone remembers to.
     """
     job_manager.save_to_context(
         {
@@ -51,6 +51,7 @@ async def check_allele_first_published_at(ctx: dict, job_id: int, job_manager: J
         f"(ids {shown}{more}). Set too early, the alleles RLS policy shows them to everyone."
     )
     logger.error(msg=reason, extra=job_manager.logging_context())
+
     return JobExecutionOutcome.failed(
         reason=reason,
         data={"drifted_allele_count": len(drifted), "drifted_allele_ids": drifted[:DRIFT_IDS_REPORTED]},

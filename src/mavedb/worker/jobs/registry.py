@@ -13,6 +13,7 @@ from mavedb.lib.types.workflow import JobDefinition
 from mavedb.models.enums.job_pipeline import JobType
 from mavedb.worker.jobs.data_management import (
     check_allele_first_published_at,
+    mark_alleles_published_for_score_set,
     refresh_materialized_views,
     refresh_published_variants_view,
 )
@@ -51,6 +52,7 @@ BACKGROUND_FUNCTIONS: List[Callable] = [
     populate_vep_for_score_set,
     # Data management jobs
     check_allele_first_published_at,
+    mark_alleles_published_for_score_set,
     refresh_materialized_views,
     refresh_published_variants_view,
     # Pipeline management jobs
@@ -180,6 +182,13 @@ STANDALONE_JOB_DEFINITIONS: dict[Callable, JobDefinition] = {
         "params": {"correlation_id": None},
         "function": "refresh_materialized_views",
         "key": "refresh_materialized_views",
+        "type": JobType.DATA_MANAGEMENT,
+    },
+    mark_alleles_published_for_score_set: {
+        "dependencies": [],
+        "params": {"score_set_id": None, "correlation_id": None},
+        "function": "mark_alleles_published_for_score_set",
+        "key": "mark_alleles_published_for_score_set",
         "type": JobType.DATA_MANAGEMENT,
     },
     refresh_published_variants_view: {

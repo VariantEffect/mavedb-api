@@ -9,6 +9,7 @@ persona can see with the names it should.
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import date
 from typing import Optional
 
 import pytest
@@ -17,9 +18,10 @@ pytest.importorskip("psycopg2")
 
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
+from sqlalchemy.orm import Session
 
 from mavedb.db.rls import API_ROLE, WORKER_ROLE
-from mavedb.lib.alleles import first_published_at_drift
+from mavedb.lib.alleles import first_published_at_drift, mark_score_set_alleles_published
 
 pytestmark = pytest.mark.integration
 
@@ -804,12 +806,51 @@ def test_first_published_at_link_from_public_score_set_sets_it_and_private_leave
     assert first_published_at_drift(session) == []
 
 
-def test_first_published_at_publishing_a_score_set_sets_it_for_alleles_it_links(shared, session):
+def test_mark_score_set_alleles_published_published_score_set_sets_it_for_alleles_it_links(shared, session):
+    _publish_private_tree(session, shared, "2026-02-02")
+
+    marked = mark_score_set_alleles_published(session, shared["s_private"])
+    session.commit()
+
+    assert marked == 1
+    assert str(_first_published(session, shared, "a_private")) == "2026-02-02"
+    assert first_published_at_drift(session) == []
+
+
+def test_mark_score_set_alleles_published_leaves_updated_at_alone(shared, session):
+    session.execute(text("UPDATE alleles SET updated_at = '2020-01-01' WHERE id = :id"), {"id": shared["a_private"]})
+    _publish_private_tree(session, shared, "2026-02-02")
+
+    mark_score_set_alleles_published(session, shared["s_private"])
+    session.commit()
+
+    updated_at = session.execute(
+        text("SELECT updated_at FROM alleles WHERE id = :id"), {"id": shared["a_private"]}
+    ).scalar_one()
+    assert str(updated_at) == "2020-01-01"
+
+
+def test_mark_score_set_alleles_published_private_score_set_marks_nothing(shared, session):
+    marked = mark_score_set_alleles_published(session, shared["s_private"])
+    session.commit()
+
+    assert marked == 0
+    assert _first_published(session, shared, "a_private") is None
+
+
+def test_first_published_at_drift_allele_of_a_just_published_score_set_is_not_reported(shared, session):
+    _publish_private_tree(session, shared, date.today().isoformat())
+    session.commit()
+
+    assert _first_published(session, shared, "a_private") is None
+    assert first_published_at_drift(session) == []
+
+
+def test_first_published_at_drift_reports_an_allele_left_unmarked_past_the_grace_period(shared, session):
     _publish_private_tree(session, shared, "2026-02-02")
     session.commit()
 
-    assert str(_first_published(session, shared, "a_private")) == "2026-02-02"
-    assert first_published_at_drift(session) == []
+    assert first_published_at_drift(session) == [shared["a_private"]]
 
 
 def test_first_published_at_is_never_overwritten(shared, session):
@@ -822,6 +863,7 @@ def test_first_published_at_is_never_overwritten(shared, session):
         {"mr": shared["mr_private"], "a": shared["a_public"], "s": shared["s_private"]},
     )
     _publish_private_tree(session, shared, "2030-01-01")
+    mark_score_set_alleles_published(session, shared["s_private"])
     session.commit()
 
     assert _first_published(session, shared, "a_public") == before
@@ -850,10 +892,24 @@ def test_first_published_at_drift_reports_an_allele_set_without_a_public_link(sh
     assert first_published_at_drift(session) == [shared["a_private"]]
 
 
-def test_first_published_at_publishing_as_the_api_role_sets_it(shared, session, login_as):
+def test_alleles_policy_allele_of_a_just_published_score_set_is_visible_before_it_is_marked(shared, session, login_as):
     shared.enable(*RECORD_TABLES, *OWNED_TABLES, *SHARED_TABLES)
 
     with _as(login_as, shared, PERSONAS["owner"]) as conn:
         _publish_private_tree(conn, shared, "2026-02-02")
+
+    assert _first_published(session, shared, "a_private") is None
+    with _as(login_as, shared, PERSONAS["anonymous"]) as conn:
+        assert "a_private" in _visible(conn, shared, "alleles")
+
+
+def test_mark_score_set_alleles_published_as_the_worker_role_sets_it(shared, session, login_as):
+    shared.enable(*RECORD_TABLES, *OWNED_TABLES, *SHARED_TABLES)
+    with _as(login_as, shared, PERSONAS["owner"]) as conn:
+        _publish_private_tree(conn, shared, "2026-02-02")
+
+    with Session(login_as(WORKER_ROLE)) as worker:
+        mark_score_set_alleles_published(worker, shared["s_private"])
+        worker.commit()
 
     assert str(_first_published(session, shared, "a_private")) == "2026-02-02"

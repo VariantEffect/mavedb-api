@@ -17,7 +17,6 @@ RLS_FUNCTIONS = (
     "mavedb_user_id",
     "mavedb_roles",
     "mavedb_mark_alleles_published_by_links",
-    "mavedb_mark_alleles_published_by_score_set",
 )
 
 _HEADER = """\

@@ -10,10 +10,10 @@ ties all three together.
 
 from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Optional, TypeVar
 
-from sqlalchemy import and_, exists, select
+from sqlalchemy import and_, exists, select, update
 from sqlalchemy.orm import Session, joinedload
 
 from mavedb.lib.permissions import Action, has_permission
@@ -29,6 +29,9 @@ from mavedb.models.variant import Variant
 # query's IN list (a variant's record links can fan out to dozens of reverse-translation members) and the
 # number of ORM rows held at once.
 VARIANT_CHUNK_SIZE = 500
+
+FIRST_PUBLISHED_AT_GRACE = timedelta(days=1)
+"""How long after a score set is published its alleles may wait for the publish pipeline to mark them."""
 
 VariantT = TypeVar("VariantT")
 InputsT = TypeVar("InputsT")
@@ -233,21 +236,53 @@ def get_allele_translations(
     )
 
 
+def mark_score_set_alleles_published(db: Session, score_set_id: int) -> int:
+    """Set ``first_published_at`` on the alleles a public score set links that don't have it, and return how many.
+
+    Does nothing for a private score set: a set date shows the allele to everyone. The publish pipeline calls this
+    after the request, because rewriting the rows takes minutes for the largest score sets (#1071).
+    """
+    result = db.execute(
+        update(Allele)
+        .where(
+            Allele.id == MappingRecordAllele.allele_id,
+            MappingRecordAllele.score_set_id == ScoreSet.id,
+            ScoreSet.id == score_set_id,
+            ScoreSet.private.is_(False),
+            Allele.first_published_at.is_(None),
+        )
+        # Setting updated_at to itself stops onupdate bumping it: first_published_at is derived visibility, not
+        # allele content.
+        .values(first_published_at=ScoreSet.published_date, updated_at=Allele.updated_at)
+        .execution_options(synchronize_session=False)
+    )
+    return result.rowcount  # type: ignore[attr-defined]
+
+
 def first_published_at_drift(db: Session) -> list[int]:
     """Return the ids of alleles whose ``first_published_at`` disagrees with their links (#809).
 
     The column should be set exactly when a public score set links the allele, retired links included. The RLS
     policy shows a set allele to everyone, so one set too early would disclose an allele only private score sets
-    produced. Triggers maintain it; this recomputes it from the links to check them.
+    produced. A trigger and the publish pipeline maintain it; this recomputes it from the links to check them.
+
+    An allele only a just-published score set links may still be waiting for the pipeline, so it isn't reported
+    until ``FIRST_PUBLISHED_AT_GRACE`` has passed.
     """
-    linked_from_public = exists(
+    linked_from_public = (
         select(1)
         .select_from(MappingRecordAllele)
         .join(ScoreSet, ScoreSet.id == MappingRecordAllele.score_set_id)
         .where(MappingRecordAllele.allele_id == Allele.id, ScoreSet.private.is_(False))
     )
+    overdue = linked_from_public.where(ScoreSet.published_date < date.today() - FIRST_PUBLISHED_AT_GRACE)
     return list(
         db.scalars(
-            select(Allele.id).where(Allele.first_published_at.is_not(None) != linked_from_public).order_by(Allele.id)
+            select(Allele.id)
+            .where(
+                (Allele.first_published_at.is_not(None) & ~exists(linked_from_public))
+                | (Allele.first_published_at.is_(None) & exists(overdue))
+            )
+            .order_by(Allele.id)
         )
     )
