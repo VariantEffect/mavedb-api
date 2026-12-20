@@ -327,8 +327,7 @@ async def submit_score_set_mappings_to_car(ctx: dict, job_id: int, job_manager: 
             100,
             f"Submitting alleles to CAR (batch {batch_idx + 1} / {len(batches)}).",
         )
-        # The PUT and its retry waits block for minutes, so keep them off the event loop the worker's other job
-        # shares. The default thread pool suits waiting on HTTP; ctx["pool"] is a process pool kept for CPU work.
+        # A thread, not ctx["pool"]: the PUT and its retry waits block for minutes, but on I/O, not CPU.
         registered_alleles = await run_in_executor_with_logging_context(
             None, functools.partial(car_service.dispatch_submissions, hgvs_list)
         )
