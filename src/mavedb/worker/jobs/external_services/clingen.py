@@ -327,7 +327,11 @@ async def submit_score_set_mappings_to_car(ctx: dict, job_id: int, job_manager: 
             100,
             f"Submitting alleles to CAR (batch {batch_idx + 1} / {len(batches)}).",
         )
-        registered_alleles = car_service.dispatch_submissions(hgvs_list)
+        # The PUT and its retry waits block for minutes, so keep them off the event loop the worker's other job
+        # shares. The default thread pool suits waiting on HTTP; ctx["pool"] is a process pool kept for CPU work.
+        registered_alleles = await run_in_executor_with_logging_context(
+            None, functools.partial(car_service.dispatch_submissions, hgvs_list)
+        )
 
         # CAR's contract is one result per submitted HGVS, in order — that is what makes the
         # positional zip below valid. A different count (including the empty list dispatch returns

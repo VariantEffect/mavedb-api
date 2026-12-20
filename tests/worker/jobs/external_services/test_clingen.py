@@ -4,7 +4,9 @@ import pytest
 
 pytest.importorskip("arq")
 
+import asyncio
 import json
+import threading
 from copy import deepcopy
 from unittest.mock import MagicMock, patch
 
@@ -12,6 +14,7 @@ import requests
 from sqlalchemy import select
 
 from mavedb.lib.annotation_status_manager import AnnotationStatusManager
+from mavedb.lib.logging.context import bound_logging_context
 from mavedb.lib.types.workflow import JobExecutionOutcome
 from mavedb.lib.variants import get_hgvs_from_post_mapped
 from mavedb.models.allele import Allele
@@ -818,6 +821,79 @@ class TestClingenSubmitScoreSetMappingsToCarUnit:
             select(AnnotationStatus).where(AnnotationStatus.annotation_type == "clingen_allele_id")
         ).all()
         assert [event.disposition for event in events] == ["present"]
+
+    async def test_submit_score_set_mappings_to_car_dispatch_runs_off_the_event_loop_and_keeps_logging_context(
+        self,
+        mock_worker_ctx,
+        session,
+        with_submit_score_set_mappings_to_car_job,
+        submit_score_set_mappings_to_car_sample_job_run,
+        mock_s3_client,
+        sample_score_dataframe,
+        sample_count_dataframe,
+        with_dummy_setup_jobs,
+        dummy_variant_creation_job_run,
+        dummy_variant_mapping_job_run,
+    ):
+        """The CAR PUT and its backoff block, so they must not run on the event loop the worker's other job shares.
+
+        The mocked PUT waits for an event that only a coroutine on the event loop can set. Run on the loop, the PUT
+        would hold the loop until the wait timed out and the coroutine could never have set it.
+        """
+        await create_mappings_in_score_set(
+            session,
+            mock_s3_client,
+            mock_worker_ctx,
+            sample_score_dataframe,
+            sample_count_dataframe,
+            dummy_variant_creation_job_run,
+            dummy_variant_mapping_job_run,
+        )
+        alleles = session.scalars(select(Allele)).all()
+        assert len(alleles) == 1
+
+        dispatch_started = threading.Event()
+        loop_progressed = threading.Event()
+
+        def car_put(url, data, timeout):
+            dispatch_started.set()
+            car_put.loop_progressed_while_blocked = loop_progressed.wait(timeout=5)
+            response = requests.Response()
+            response.url = url
+            response.status_code = 200
+            response._content = json.dumps([_car_response(f"CA{alleles[0].id}", alleles[0])]).encode()
+            return response
+
+        async def other_job_on_the_loop():
+            while not dispatch_started.is_set():
+                await asyncio.sleep(0.01)
+            loop_progressed.set()
+
+        job_manager = JobManager(session, mock_worker_ctx["redis"], submit_score_set_mappings_to_car_sample_job_run.id)
+        with (
+            patch("mavedb.lib.clingen.services.requests.put", side_effect=car_put),
+            patch("mavedb.lib.clingen.services.GENBOREE_ACCOUNT_NAME", "testuser"),
+            patch("mavedb.lib.clingen.services.GENBOREE_ACCOUNT_PASSWORD", "testpass"),
+            patch("mavedb.worker.jobs.external_services.clingen.CAR_SUBMISSION_ENDPOINT", "http://fake-endpoint"),
+            patch("mavedb.worker.jobs.external_services.clingen.CLIN_GEN_SUBMISSION_ENABLED", True),
+            # Bound as production's job management binds it; test mode leaves the job's context unbound.
+            bound_logging_context(job_manager.context),
+        ):
+            result, _ = await asyncio.gather(
+                submit_score_set_mappings_to_car(
+                    mock_worker_ctx, submit_score_set_mappings_to_car_sample_job_run.id, job_manager
+                ),
+                other_job_on_the_loop(),
+            )
+
+        assert car_put.loop_progressed_while_blocked
+        assert result.status == JobStatus.SUCCEEDED
+        session.refresh(alleles[0])
+        assert alleles[0].clingen_allele_id == f"CA{alleles[0].id}"
+
+        # What dispatch_submissions records in the thread reaches the job's context.
+        assert job_manager.context["car_submission_count"] == 1
+        assert job_manager.context["car_submission_response_count"] == 1
 
     async def test_submit_score_set_mappings_to_car_preexisting(
         self,
