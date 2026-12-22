@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 from sqlalchemy import select, text
 
+from mavedb.db.errors import DatabaseBusy
+from mavedb.db.timeouts import apply_worker_timeouts
 from mavedb.lib.types.workflow import JobExecutionOutcome
 from mavedb.models.annotation_status import AnnotationStatus
 from mavedb.models.clinical_control import ClinvarControl
@@ -18,7 +20,9 @@ from mavedb.models.enums.disposition import Disposition
 from mavedb.models.enums.event_reason import EventReason
 from mavedb.models.enums.job_pipeline import FailureCategory, JobStatus
 from mavedb.worker.jobs.external_services.clinvar import refresh_clinvar_controls
+from mavedb.worker.lib.managers.constants import RETRYABLE_FAILURE_CATEGORIES
 from mavedb.worker.lib.managers.job_manager import JobManager
+from mavedb.worker.lib.managers.utils import classify_exception
 
 pytestmark = pytest.mark.usefixtures("patch_db_session_ctxmgr")
 
@@ -484,6 +488,134 @@ class TestRefreshClinvarControlsUnit:
         assert result.status == JobStatus.SUCCEEDED
         assert result.data["created_link_count"] == 2
         assert write_xids_during_lookups == [None, None]
+
+    async def test_refresh_clinvar_controls_release_downloads_hold_no_uncommitted_writes(
+        self,
+        mock_worker_ctx,
+        session,
+        with_refresh_clinvar_controls_job,
+        sample_refresh_clinvar_controls_job_run,
+        setup_rt_derived_allele_with_caid,
+    ):
+        """The second release's download is awaited after the first release's writes, which must be committed by then."""
+        write_xids_during_downloads = []
+
+        async def download(month, year):
+            write_xids_during_downloads.append(
+                session.execute(text("SELECT pg_current_xact_id_if_assigned()")).scalar()
+            )
+            return MOCK_CLINVAR_DATA
+
+        with (
+            patch(
+                "mavedb.worker.jobs.external_services.clinvar._generate_clinvar_versions",
+                return_value=[(2025, 1), (2026, 1)],
+            ),
+            patch(
+                "mavedb.worker.jobs.external_services.clinvar.get_associated_clinvar_allele_id",
+                return_value="VCV000000123",
+            ),
+            patch(
+                "mavedb.worker.jobs.external_services.clinvar.fetch_clinvar_variant_data",
+                side_effect=download,
+            ),
+        ):
+            result = await refresh_clinvar_controls(
+                mock_worker_ctx,
+                sample_refresh_clinvar_controls_job_run.id,
+                JobManager(session, mock_worker_ctx["redis"], sample_refresh_clinvar_controls_job_run.id),
+            )
+
+        assert result.status == JobStatus.SUCCEEDED
+        assert result.data["created_link_count"] == 4
+        assert write_xids_during_downloads == [None, None]
+
+    async def test_refresh_clinvar_controls_writes_controls_in_clinvar_id_order(
+        self,
+        mock_worker_ctx,
+        session,
+        with_refresh_clinvar_controls_job,
+        sample_refresh_clinvar_controls_job_run,
+        setup_rt_derived_allele_with_caid,
+    ):
+        """Jobs in separate worker processes deadlock if they lock shared controls in different orders."""
+        _, first_allele, second_allele = setup_rt_derived_allele_with_caid
+        clinvar_ids = {first_allele.clingen_allele_id: "200", second_allele.clingen_allele_id: "100"}
+
+        with (
+            patch(
+                "mavedb.worker.jobs.external_services.clinvar.get_associated_clinvar_allele_id",
+                side_effect=clinvar_ids.get,
+            ),
+            patch(
+                "mavedb.worker.jobs.external_services.clinvar.fetch_clinvar_variant_data",
+                return_value={clinvar_id: MOCK_CLINVAR_DATA["VCV000000123"] for clinvar_id in clinvar_ids.values()},
+            ),
+        ):
+            result = await refresh_clinvar_controls(
+                mock_worker_ctx,
+                sample_refresh_clinvar_controls_job_run.id,
+                JobManager(session, mock_worker_ctx["redis"], sample_refresh_clinvar_controls_job_run.id),
+            )
+
+        assert result.status == JobStatus.SUCCEEDED
+        assert result.data["created_link_count"] == 2
+        in_write_order = session.scalars(select(ClinvarControl.db_identifier).order_by(ClinvarControl.id)).all()
+        assert in_write_order == ["100", "200"]
+
+    async def test_refresh_clinvar_controls_locked_control_fails_with_retryable_lock_timeout(
+        self,
+        mock_worker_ctx,
+        session,
+        with_refresh_clinvar_controls_job,
+        sample_refresh_clinvar_controls_job_run,
+        setup_sample_alleles_with_caid,
+        monkeypatch,
+    ):
+        """A control row another process holds locked fails the job instead of freezing the worker."""
+        job_run_id = sample_refresh_clinvar_controls_job_run.id
+        control = ClinvarControl(
+            db_name="ClinVar",
+            db_identifier="VCV000000123",
+            db_version="01_2026",
+            gene_symbol="TEST",
+            clinical_significance="benign",
+            clinical_review_status="reviewed by expert panel",
+        )
+        session.add(control)
+        session.commit()
+        control_id = control.id
+        session.commit()
+
+        # Timeouts apply to new connections only, so drop the pooled one.
+        engine = session.get_bind()
+        monkeypatch.setattr("mavedb.db.timeouts.WORKER_LOCK_TIMEOUT_SECONDS", 1)
+        apply_worker_timeouts(engine)
+        engine.dispose()
+
+        with engine.connect() as other_process:
+            # Without a lock timeout the job would wait forever. This ends the wait, so the test fails instead of hanging.
+            other_process.execute(text("SET LOCAL idle_in_transaction_session_timeout = '10s'"))
+            other_process.execute(select(ClinvarControl.id).where(ClinvarControl.id == control_id).with_for_update())
+
+            with (
+                patch(
+                    "mavedb.worker.jobs.external_services.clinvar.get_associated_clinvar_allele_id",
+                    return_value="VCV000000123",
+                ),
+                patch(
+                    "mavedb.worker.jobs.external_services.clinvar.fetch_clinvar_variant_data",
+                    return_value=MOCK_CLINVAR_DATA,
+                ),
+                pytest.raises(DatabaseBusy) as lock_timeout,
+            ):
+                await refresh_clinvar_controls(
+                    mock_worker_ctx, job_run_id, JobManager(session, mock_worker_ctx["redis"], job_run_id)
+                )
+
+        session.rollback()
+        assert classify_exception(lock_timeout.value) in RETRYABLE_FAILURE_CATEGORIES
+        assert session.scalars(select(ClinvarAlleleLink)).all() == []
 
     async def test_idempotent_rerun_skips_and_does_not_duplicate(
         self,
