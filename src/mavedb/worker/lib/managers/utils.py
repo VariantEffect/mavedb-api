@@ -15,6 +15,7 @@ import sqlalchemy.exc
 from arq.constants import default_queue_name
 
 from mavedb.db.errors import MissingGrant, RowSecurityViolation
+from mavedb.lib.http import RETRYABLE_STATUSES
 from mavedb.lib.types.workflow import JobExecutionOutcome
 from mavedb.models.enums.job_pipeline import DependencyType, FailureCategory, JobStatus
 from mavedb.models.job_run import JobRun
@@ -73,7 +74,15 @@ mapping itself and leaves the main worker's slots to work that doesn't need the 
 
 
 def classify_exception(exc: Exception) -> FailureCategory:
-    """Map an exception to a FailureCategory. Uses isinstance to match parent classes."""
+    """Map an exception to a FailureCategory: an HTTP error by its response's status, any other by its type.
+
+    Uses isinstance to match parent classes.
+    """
+    if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
+        if exc.response.status_code in RETRYABLE_STATUSES:
+            return FailureCategory.SERVICE_UNAVAILABLE
+        return FailureCategory.DEPENDENCY_FAILURE
+
     for exc_type, category in EXCEPTION_TO_FAILURE_CATEGORY.items():
         if isinstance(exc, exc_type):
             return category

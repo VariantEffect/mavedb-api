@@ -13,12 +13,14 @@ from collections import Counter
 from datetime import date, datetime, timezone
 from typing import Any, Optional
 
+import requests
 from sqlalchemy import cast, func, null, select
 from sqlalchemy.dialects.postgresql import JSONB
 
 from mavedb.data_providers.services import vrs_mapper
 from mavedb.lib.annotation_status_manager import AnnotationStatusManager
 from mavedb.lib.exceptions import (
+    MappingBudgetExceededError,
     NonexistentMappingReferenceError,
     NonexistentMappingResultsError,
     NonexistentMappingScoresError,
@@ -44,7 +46,9 @@ from mavedb.models.user import User
 from mavedb.models.variant import Variant
 from mavedb.worker.jobs.utils.setup import validate_job_params
 from mavedb.worker.lib.decorators.pipeline_management import with_pipeline_management
+from mavedb.worker.lib.managers.constants import RETRYABLE_FAILURE_CATEGORIES
 from mavedb.worker.lib.managers.job_manager import JobManager
+from mavedb.worker.lib.managers.utils import classify_exception
 
 logger = logging.getLogger(__name__)
 
@@ -170,8 +174,8 @@ async def map_variants_for_score_set(ctx: dict, job_id: int, job_manager: JobMan
             mapping_results = await asyncio.wait_for(
                 run_in_executor_with_logging_context(ctx["pool"], blocking), timeout=map_budget
             )
-        except asyncio.TimeoutError as e:
-            raise TimeoutError(
+        except (asyncio.TimeoutError, requests.exceptions.ReadTimeout) as e:
+            raise MappingBudgetExceededError(
                 f"Mapping for {score_set.urn} exceeded its {map_budget}s budget ({variant_count} variants); "
                 "the mapping service did not return in time."
             ) from e
@@ -524,7 +528,12 @@ async def map_variants_for_score_set(ctx: dict, job_id: int, job_manager: JobMan
         job_manager.db.add(score_set)
         job_manager.db.flush()
 
-    except (NonexistentMappingResultsError, NonexistentMappingScoresError, NonexistentMappingReferenceError) as e:
+    except (
+        MappingBudgetExceededError,
+        NonexistentMappingResultsError,
+        NonexistentMappingScoresError,
+        NonexistentMappingReferenceError,
+    ) as e:
         job_manager.db.rollback()
 
         score_set.mapping_state = MappingState.failed
@@ -538,7 +547,10 @@ async def map_variants_for_score_set(ctx: dict, job_id: int, job_manager: JobMan
         return JobExecutionOutcome.failed(
             reason=str(e),
             data={"score_set_id": score_set.id, "mapped_count": 0, "total_count": 0},
-            failure_category=FailureCategory.DATA_ERROR,
+            # Not TIMEOUT, which is retried: another attempt would redo hours of mapping and likely run out again.
+            failure_category=FailureCategory.VRS_MAPPING_FAILED
+            if isinstance(e, MappingBudgetExceededError)
+            else FailureCategory.DATA_ERROR,
         )
 
     except Exception as e:
@@ -546,9 +558,13 @@ async def map_variants_for_score_set(ctx: dict, job_id: int, job_manager: JobMan
 
         score_set.mapping_state = MappingState.failed
         if not score_set.mapping_errors:
-            score_set.mapping_errors = {
-                "error_message": f"Encountered an unexpected error while parsing mapped variants. This job will be retried up to {job.max_retries} times (this was attempt {job.retry_count})."
-            }
+            error_message = "Encountered an unexpected error while parsing mapped variants."
+            retries = job.retry_count or 0
+            if classify_exception(e) in RETRYABLE_FAILURE_CATEGORIES and retries < job.max_retries:
+                error_message += (
+                    f" This job will be retried up to {job.max_retries} times (this was attempt {retries})."
+                )
+            score_set.mapping_errors = {"error_message": error_message}
         _record_mapping_failure(job_manager, e, score_set, failing_variant_urn)
         logger.error(
             msg="Encountered an unexpected error while parsing mapped variants.", extra=job_manager.logging_context()
