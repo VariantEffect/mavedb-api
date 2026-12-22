@@ -18,8 +18,8 @@ DEFAULT_HTTP_TIMEOUT = (
 )
 """(connect, read) timeout a ``TimeoutSession`` applies when neither it nor the call names one."""
 
-RETRYABLE_STATUSES = frozenset({429, *range(500, 600)})
-"""Rate limits and server errors, which can succeed on a later attempt. Other 4xx won't."""
+RETRYABLE_STATUSES = frozenset({408, 429, *range(500, 600)})
+"""Request timeouts, rate limits and server errors, which can succeed on a later attempt. Other 4xx won't."""
 RETRYABLE_EXCEPTIONS: tuple[type[requests.exceptions.RequestException], ...] = (
     requests.exceptions.ConnectionError,
     requests.exceptions.Timeout,
