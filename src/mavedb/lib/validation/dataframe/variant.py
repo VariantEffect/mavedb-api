@@ -11,6 +11,7 @@ from mavedb.lib.validation.constants.target import strict_valid_sequence_types a
 from mavedb.lib.validation.dataframe.column import (
     construct_target_sequence_mappings,
     generate_variant_prefixes,
+    split_qualified_variants,
     validate_hgvs_column_properties,
     validate_variant_column,
     validate_variant_formatting,
@@ -251,12 +252,25 @@ def validate_transgenic_variant(
     if not variant_string:
         return True, None
 
-    # variants can exist on the same line separated by a space
-    for variant in variant_string.split(" "):
+    # variants can exist on the same line separated by a space. A target label may contain a space
+    # itself, so a fully qualified line is split against the known labels rather than on the space.
+    if is_fully_qualified:
+        variants = split_qualified_variants(str(variant_string), list(target_sequences.keys()))
+    else:
+        variants = str(variant_string).split(" ")
+
+    for qualified_variant in variants:
         if is_fully_qualified:
-            name, variant = str(variant).split(":")
+            # A variant whose qualifier is missing or unrecognized is a validation failure, not a
+            # crash; returning it keeps it in the aggregated ValidationError the caller raises.
+            name, separator, variant = str(qualified_variant).partition(":")
+            if not separator:
+                return False, f"unqualified variant string '{qualified_variant}' at row {idx}"
+            if name not in target_sequences:
+                return False, f"unknown target '{name}' for variant string '{qualified_variant}' at row {idx}"
         else:
             name = list(target_sequences.keys())[0]
+            variant = qualified_variant
 
         if variant is not None:
             try:
