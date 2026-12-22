@@ -152,14 +152,15 @@ async def map_variants_for_score_set(ctx: dict, job_id: int, job_manager: JobMan
 
         # Do not block Worker event loop during mapping, see: https://arq-docs.helpmanual.io/#synchronous-jobs.
         vrs = vrs_mapper()
-        blocking = functools.partial(vrs.map_score_set, score_set.urn)
-
         mapping_results = None
 
         variant_count = job_manager.db.scalar(
             select(func.count(Variant.id)).where(Variant.score_set_id == score_set.id)
         )
         map_budget = _map_budget_seconds(variant_count or 0)
+        # Two limits, because they stop different things. The wait_for below fails the job at the budget, but the
+        # pool process keeps waiting on the mapper and holds its slot. The read timeout ends that request too.
+        blocking = functools.partial(vrs.map_score_set, score_set.urn, read_timeout=map_budget)
 
         logger.debug(msg="Mapping variants using VRS mapping service.", extra=job_manager.logging_context())
         job_manager.update_progress(30, 100, "Mapping variants using VRS mapping service.")

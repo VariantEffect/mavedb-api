@@ -8,12 +8,14 @@ The mapping process is asynchronous, requiring both submission and polling
 jobs to handle the UniProt API's batch processing workflow.
 """
 
+import functools
 import logging
 from typing import Optional, TypedDict
 
 from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 
+from mavedb.lib.logging.context import run_in_executor_with_logging_context
 from mavedb.lib.mapping import extract_ids_from_post_mapped_metadata
 from mavedb.lib.types.workflow import JobExecutionOutcome
 from mavedb.lib.uniprot.id_mapping import UniProtIDMappingAPI
@@ -126,7 +128,12 @@ async def submit_uniprot_mapping_jobs_for_score_set(
         from_db = infer_db_name_from_sequence_accession(acs[0])
         # Store the submitted form: polling matches results by the accession UniProt echoes back.
         ac_to_map = id_mapping_query_accession(acs[0], from_db)
-        spawned_job = uniprot_api.submit_id_mapping(from_db, "UniProtKB", [ac_to_map])  # type: ignore
+        # Saved here because anything the client saves in the executor is lost if it raises.
+        job_manager.save_to_context({"uniprot_submission_accession": ac_to_map}, overwrite=True)
+        spawned_job = await run_in_executor_with_logging_context(
+            None,
+            functools.partial(uniprot_api.submit_id_mapping, from_db, "UniProtKB", [ac_to_map]),  # type: ignore
+        )
 
         # Explicitly cast ints to strs in mapping job keys. These are converted to strings internally
         # by SQLAlchemy when storing job_params as JSON, so be explicit here to avoid confusion.
@@ -255,8 +262,15 @@ async def poll_uniprot_mapping_jobs_for_score_set(
             )
             continue
 
+        # Saved here because anything the client saves in the executor is lost if it raises.
+        job_manager.save_to_context({"uniprot_job_id": mapping_job_id}, overwrite=True)
+
         # Check if the mapping job is ready
-        if not uniprot_api.check_id_mapping_results_ready(mapping_job_id):
+        # The client blocks on HTTP and sleeps between status polls, so it runs off the event loop.
+        results_ready = await run_in_executor_with_logging_context(
+            None, functools.partial(uniprot_api.check_id_mapping_results_ready, mapping_job_id)
+        )
+        if not results_ready:
             logger.warning(
                 msg=f"Job {mapping_job_id} not ready. Will retry polling.",
                 extra=job_manager.logging_context(),
@@ -265,7 +279,9 @@ async def poll_uniprot_mapping_jobs_for_score_set(
             continue
 
         # Extract mapped UniProt IDs from results
-        results = uniprot_api.get_id_mapping_results(mapping_job_id)
+        results = await run_in_executor_with_logging_context(
+            None, functools.partial(uniprot_api.get_id_mapping_results, mapping_job_id)
+        )
         mapped_ids = uniprot_api.extract_uniprot_id_from_results(results)
         mapped_ac = mapping_job["accession"]
 

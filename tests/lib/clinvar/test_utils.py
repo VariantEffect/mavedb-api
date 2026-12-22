@@ -5,9 +5,11 @@ from datetime import datetime
 
 import pytest
 import requests
+from filelock import FileLock, Timeout
 
 from mavedb.lib.clinvar.constants import CLINVAR_FIELDS_TO_KEEP, NCBI_HTTP_TIMEOUT
 from mavedb.lib.clinvar.utils import (
+    _ncbi_session,
     clinvar_variation_url,
     fetch_clinvar_variant_data,
     validate_clinvar_variant_summary_date,
@@ -163,6 +165,25 @@ class TestFetchClinvarVariantData:
         await fetch_clinvar_variant_data(4, 2019)
 
         assert timeouts == [NCBI_HTTP_TIMEOUT, NCBI_HTTP_TIMEOUT]
+
+    def test_ncbi_session_requests_bounded_by_ncbi_timeout(self, requests_mock):
+        requests_mock.get("https://ftp.ncbi.nlm.nih.gov/pub/clinvar/anything.gz")
+
+        _ncbi_session().get("https://ftp.ncbi.nlm.nih.gov/pub/clinvar/anything.gz")
+
+        assert requests_mock.last_request.timeout == NCBI_HTTP_TIMEOUT
+
+    @pytest.mark.asyncio
+    async def test_fetch_clinvar_variant_data_gives_up_waiting_for_a_held_version_lock(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("mavedb.lib.clinvar.utils.CLINVAR_CACHE_DIR", tmp_path)
+        monkeypatch.setattr("mavedb.lib.clinvar.utils.CLINVAR_LOCK_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(
+            "mavedb.lib.clinvar.utils._ncbi_session", lambda: pytest.fail("downloaded without holding the lock")
+        )
+
+        with FileLock(tmp_path / "variant_summary_2019-05.lock"):
+            with pytest.raises(Timeout):
+                await fetch_clinvar_variant_data(5, 2019)
 
     @pytest.mark.asyncio
     async def test_invalid_date_raises(self, monkeypatch, tmp_path):

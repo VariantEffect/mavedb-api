@@ -8,8 +8,9 @@ from requests.exceptions import HTTPError
 arq = pytest.importorskip("arq")
 cdot = pytest.importorskip("cdot")
 
+from mavedb.lib.http import DEFAULT_HTTP_TIMEOUT
 from mavedb.lib.logging.context import logging_context_scope
-from mavedb.lib.uniprot.constants import SWISS_PROT_ENTRY_TYPE
+from mavedb.lib.uniprot.constants import SWISS_PROT_ENTRY_TYPE, UNIPROT_ID_MAPPING_API_URL
 from mavedb.lib.uniprot.id_mapping import UniProtIDMappingAPI
 from tests.helpers.constants import (
     TEST_UNIPROT_FINISHED_JOB_STATUS_RESPONSE,
@@ -27,6 +28,28 @@ from tests.helpers.constants import (
 @pytest.fixture
 def uniprot_id_mapping_api():
     return UniProtIDMappingAPI(polling_interval=0, polling_tries=2)
+
+
+### UniProtIDMappingAPI timeout tests
+
+
+def test_id_mapping_requests_bounded_by_default_timeout(uniprot_id_mapping_api: UniProtIDMappingAPI, requests_mock):
+    redirect_url = f"{UNIPROT_ID_MAPPING_API_URL}/idmapping/results/{TEST_UNIPROT_JOB_ID}"
+    requests_mock.post(f"{UNIPROT_ID_MAPPING_API_URL}/idmapping/run", json=TEST_UNIPROT_JOB_SUBMISSION_RESPONSE)
+    requests_mock.get(
+        f"{UNIPROT_ID_MAPPING_API_URL}/idmapping/status/{TEST_UNIPROT_JOB_ID}",
+        json=TEST_UNIPROT_FINISHED_JOB_STATUS_RESPONSE,
+    )
+    requests_mock.get(
+        f"{UNIPROT_ID_MAPPING_API_URL}/idmapping/details/{TEST_UNIPROT_JOB_ID}", json={"redirectURL": redirect_url}
+    )
+    requests_mock.get(redirect_url, json=TEST_UNIPROT_ID_MAPPING_SWISS_PROT_RESPONSE)
+
+    uniprot_id_mapping_api.submit_id_mapping("RefSeq", "UniProtKB", ["ID1"])
+    uniprot_id_mapping_api.check_id_mapping_results_ready(TEST_UNIPROT_JOB_ID)
+    uniprot_id_mapping_api.get_id_mapping_results(TEST_UNIPROT_JOB_ID)
+
+    assert [request.timeout for request in requests_mock.request_history] == [DEFAULT_HTTP_TIMEOUT] * 4
 
 
 ### UniProtIDMappingAPI.submit_id_mapping tests
