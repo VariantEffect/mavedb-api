@@ -439,7 +439,8 @@ def _evaluate_release(
     whether it is. A ``corrected`` allele's link through its old AlleleID is replaced by the new link, or withdrawn
     when the new AlleleID isn't in the release. The next release's progress checkpoint commits these, before its data
     fetch awaits."""
-    for allele_id in pending:
+    # Refreshes in other worker processes upsert the same controls. A fixed order means two can't deadlock on those rows.
+    for allele_id in sorted(pending, key=lambda allele_id: (known_allele_ids[allele_id], allele_id)):
         caid, clinvar_allele_id = allele_data[allele_id], known_allele_ids[allele_id]
         # The allele has a ClinVar AlleleID but it is absent from this release's snapshot — a genuine, version-scoped
         # negative (ClinVar queried, nothing for this release).
