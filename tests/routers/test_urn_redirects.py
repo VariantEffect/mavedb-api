@@ -8,6 +8,8 @@ arq = pytest.importorskip("arq")
 cdot = pytest.importorskip("cdot")
 fastapi = pytest.importorskip("fastapi")
 
+from sqlalchemy import update
+
 from mavedb.models.experiment import Experiment as ExperimentDbModel
 from mavedb.models.experiment_set import ExperimentSet as ExperimentSetDbModel
 from mavedb.models.score_set import ScoreSet as ScoreSetDbModel
@@ -110,14 +112,15 @@ class TestForwardingRetiredUrns:
         assert response.status_code == 404
 
     @pytest.mark.parametrize(
-        "record,model",
+        "record,withdrawn",
         [
-            ("score_set", ScoreSetDbModel),
-            ("experiment", ExperimentDbModel),
-            ("experiment_set", ExperimentSetDbModel),
+            ("score_set", [ScoreSetDbModel]),
+            ("experiment", [ScoreSetDbModel, ExperimentDbModel]),
+            ("experiment_set", [ScoreSetDbModel, ExperimentDbModel, ExperimentSetDbModel]),
         ],
+        ids=["score_set", "experiment", "experiment_set"],
     )
-    def test_a_retired_urn_is_not_forwarded_to_a_private_record(self, session, client, published, record, model):
+    def test_a_retired_urn_is_not_forwarded_to_a_private_record(self, session, client, published, record, withdrawn):
         """A Location header names its target, to an anonymous caller, before any route checks anything.
 
         Publication only records a redirect onto a record it is making public, and nothing in the
@@ -125,7 +128,10 @@ class TestForwardingRetiredUrns:
         it could be reached in production: out of band.
         """
         retired_urn, published_urn = published[record]
-        session.query(model).filter(model.urn == published_urn).one().private = True
+        # The database refuses a private record with a public child (#893), so the records under this one are
+        # withdrawn with it.
+        for model in withdrawn:
+            session.execute(update(model).values(private=True, published_date=None))
         session.commit()
 
         response = client.get(f"/api/v1/{COLLECTIONS[record]}/{retired_urn}", follow_redirects=False)

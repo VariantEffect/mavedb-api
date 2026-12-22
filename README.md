@@ -135,6 +135,15 @@ To start the application, run
 docker-compose -f docker-compose-dev.yml up --build -d
 ```
 
+The services log in to the database as production's roles: the api as `mavedb_api` and the workers as
+`mavedb_worker`. Before they start, the one-shot `db-setup` service creates the roles, gives `mavedb_owner`
+anything in the schema the `postgres` user owns, and runs `alembic upgrade head` as `mavedb_migrate`. It runs on
+every `up`, and each step is safe to repeat, so a database created before the roles existed is converted the first
+time and left alone afterwards. To migrate after pulling new migrations, run
+```
+docker-compose -f docker-compose-dev.yml run --rm db-setup
+```
+
 Docker integration can also be configured in IDEs like PyCharm.
 
 ### Running the API server directly for development

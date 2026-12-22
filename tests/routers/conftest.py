@@ -9,7 +9,6 @@ from mavedb.models.controlled_keyword import ControlledKeyword
 from mavedb.models.enums.user_role import UserRole
 from mavedb.models.gnomad_variant import GnomADVariant
 from mavedb.models.license import License
-from mavedb.models.publication_identifier import PublicationIdentifier
 from mavedb.models.role import Role
 from mavedb.models.taxonomy import Taxonomy
 from mavedb.models.user import User
@@ -24,7 +23,6 @@ from tests.helpers.constants import (
     TEST_GNOMAD_VARIANT,
     TEST_INACTIVE_LICENSE,
     TEST_LICENSE,
-    TEST_PUBMED_PUBLICATION,
     TEST_SAVED_TAXONOMY,
     TEST_USER,
 )
@@ -46,7 +44,6 @@ def setup_router_db(session):
     db.add(User(**TEST_USER))
     db.add(User(**EXTRA_USER))
     db.add(User(**ADMIN_USER, role_objs=[Role(name=UserRole.admin)]))
-    db.add(PublicationIdentifier(**TEST_PUBMED_PUBLICATION))
     db.add(Taxonomy(**TEST_SAVED_TAXONOMY))
     db.add(License(**TEST_LICENSE))
     db.add(License(**TEST_INACTIVE_LICENSE))

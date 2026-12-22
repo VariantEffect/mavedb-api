@@ -1,8 +1,11 @@
 import logging  # noqa: F401
 import os
+import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
 from unittest import mock
 
 import email_validator
@@ -11,6 +14,7 @@ import pytest_postgresql
 import pytest_socket
 from pytest_postgresql import factories
 from sqlalchemy import URL, create_engine, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
 
@@ -18,8 +22,10 @@ from sqlalchemy.pool import NullPool
 # This ensures ClinGen API caching uses in-memory cache instead of Redis during tests
 os.environ.setdefault("CLINGEN_CACHE_BACKEND", "memory")
 
-from mavedb.db.base import Base
+from mavedb.db import rls_checks
+from mavedb.db.bootstrap import bootstrap_cluster, bootstrap_database
 from mavedb.db.errors import translate_database_errors
+from mavedb.db.rls import API_ROLE, MIGRATE_ROLE, OWNER_ROLE, RELATIONS, WORKER_ROLE, ApiAccess
 from mavedb.lib.logging.context import set_strict_collisions
 from mavedb.models import *  # noqa: F403
 from mavedb.models.experiment import Experiment
@@ -49,6 +55,8 @@ from tests.helpers.constants import (
     VALID_SCORE_SET_URN,
     VALID_VARIANT_URN,
 )
+from tests.helpers.rls import ENABLE_RLS
+from tests.helpers.util.publication import fake_publication_fetch
 
 sys.path.append(".")
 
@@ -67,23 +75,109 @@ assert pytest_postgresql.factories
 email_validator.TEST_ENVIRONMENT = True
 
 
+# Lets tests log in as each role over a real connection. The bootstrap never sets a password, so the test
+# harness does, on the test cluster only.
+TEST_ROLE_PASSWORD = "mavedb-test-only"
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+SEEDED_TABLES = ("controlled_keywords", "licenses", "mondo_terms", "roles")
+"""Tables the baseline migration fills with vocabulary, emptied in the test template."""
+
+
+def _bootstrap_cluster(engine):
+    """
+    Bootstrap the PostgreSQL cluster with the necessary roles and grants.
+
+    This function attempts to create or alter the required roles for the MaveDB cluster,
+    retrying up to 5 times in case of concurrent modifications by other test runs.
+
+    Parameters
+    ----------
+    engine : sqlalchemy.engine.Engine
+        An SQLAlchemy engine connected to the PostgreSQL cluster.
+
+    Raises
+    ------
+    sqlalchemy.exc.DBAPIError
+        If the role creation or alteration fails after 5 attempts.
+    """
+    for attempt in range(5):
+        try:
+            with engine.begin() as conn:
+                bootstrap_cluster(conn)
+                unset = conn.execute(
+                    text("SELECT rolname FROM pg_authid WHERE rolname = ANY(:roles) AND rolpassword IS NULL"),
+                    {"roles": [OWNER_ROLE, MIGRATE_ROLE, WORKER_ROLE, API_ROLE]},
+                ).scalars()
+                for role in unset:
+                    conn.execute(text(f"ALTER ROLE {role} PASSWORD '{TEST_ROLE_PASSWORD}'"))
+            return
+        except DBAPIError:
+            if attempt == 4:
+                raise
+            time.sleep(0.2 * (attempt + 1))
+
+
 def _load_schema(host, port, user, dbname, password):
-    """Build the schema once into the server's template database, which each test's database is cloned from."""
+    """Build the schema once into the server's template database, which each test's database is cloned from.
+
+    It's built the way a deployed database is: the roles and the database's grants first, then
+    ``alembic upgrade head`` as the migration role, which applies the grants after the last migration. Clones
+    inherit the grants and default privileges.
+    """
     engine = create_engine(
         URL.create("postgresql+psycopg2", username=user, password=password, host=host, port=port, database=dbname),
         poolclass=NullPool,
     )
-    Base.metadata.create_all(bind=engine)
-
-    # Create a unique index for the published_variants_materialized_view to
-    # enforce uniqueness on (variant_id, mapping_record_id, score_set_id). This
-    # allows us to test mat view refreshes that require this constraint.
+    _bootstrap_cluster(engine)
     with engine.begin() as conn:
-        conn.execute(
-            text("""CREATE UNIQUE INDEX IF NOT EXISTS published_variants_mv_unique_idx
-            ON published_variants_materialized_view (variant_id, mapping_record_id, score_set_id)"""),
-        )
+        bootstrap_database(conn)
     engine.dispose()
+
+    migrate_env = {
+        **os.environ,
+        "DB_HOST": str(host),
+        "DB_PORT": str(port),
+        "DB_DATABASE_NAME": dbname,
+        "DB_USERNAME": MIGRATE_ROLE,
+        "DB_PASSWORD": TEST_ROLE_PASSWORD,
+    }
+    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=REPO_ROOT, env=migrate_env, check=True)
+
+    # The fixtures add the vocabulary each test needs, so clear what the baseline migration seeds. A table a
+    # later migration seeds fails its fixtures' inserts until it's listed here.
+    engine = create_engine(
+        URL.create(
+            "postgresql+psycopg2",
+            username=MIGRATE_ROLE,
+            password=TEST_ROLE_PASSWORD,
+            host=host,
+            port=port,
+            database=dbname,
+        ),
+        poolclass=NullPool,
+    )
+    with engine.begin() as conn:
+        conn.execute(text(f"TRUNCATE {', '.join(SEEDED_TABLES)} RESTART IDENTITY CASCADE"))
+        if ENABLE_RLS:
+            _enable_row_level_security(conn)
+
+    engine.dispose()
+
+
+def _enable_row_level_security(conn) -> None:
+    """Enable row-level security on every guarded table, as #878 will in production (#992)."""
+    guarded = [name for name, relation in RELATIONS.items() if relation.api is ApiAccess.GUARDED]
+    tables = conn.execute(
+        text(
+            "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND c.relname = ANY(:names)"
+        ),
+        {"names": guarded},
+    ).scalars()
+    for table in tables:
+        conn.execute(text(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
 
 
 # With MAVEDB_TEST_DB_PORT set (bin/t sets it when bin/test-db is running), tests use that tmpfs-backed
@@ -121,6 +215,16 @@ def pytest_runtest_setup(item):
             pass
 
 
+@pytest.fixture(autouse=True)
+def rls_rollout_complete(request, monkeypatch):
+    """With RLS enabled on every guarded table, check against the empty list the rollout (#878) ends with.
+
+    Not for a database replayed from the migrations, which enable nothing yet.
+    """
+    if ENABLE_RLS and "replayed_database" not in request.fixturenames:
+        monkeypatch.setattr(rls_checks, "NOT_YET_ENABLED", frozenset())
+
+
 @pytest.fixture(autouse=True, scope="session")
 def strict_logging_context():
     """Fail on a logging-context collision, which production only records in ``context_collisions``."""
@@ -129,25 +233,33 @@ def strict_logging_context():
     set_strict_collisions(False)
 
 
-@pytest.fixture()
-def session(postgresql):
-    # Un-comment this line to log all database queries:
-    # logging.getLogger("sqlalchemy.engine").setLevel(logging.INFO)
-
-    connection = URL.create(
+def _url(postgresql, username: str, password: str | None) -> URL:
+    return URL.create(
         "postgresql+psycopg2",
-        username=postgresql.info.user,
-        password=postgresql.info.password or None,
+        username=username,
+        password=password,
         host=postgresql.info.host,
         port=postgresql.info.port,
         database=postgresql.info.dbname,
     )
 
+
+@pytest.fixture()
+def session(postgresql):
+    """The test's own session, logged in as the migration role, which acts as the owner of every table.
+
+    It sets up and inspects data the way a migration or deploy step would: it sees every row, and row-level
+    security doesn't apply to it. Requests run on their own ``mavedb_api`` connections (``api_sessions``), so
+    they see only what this session has committed, and a lock it holds blocks them.
+    """
+    # Un-comment this line to log all database queries:
+    # logging.getLogger("sqlalchemy.engine").setLevel(logging.INFO)
+
     # The database is a fresh clone of the schema template and is dropped after the test, so there's
     # no create_all or drop_all here. A pooled engine reuses one connection across commits instead of
     # reconnecting after each; under xdist, reconnecting overwhelms Docker's port forwarding.
     # hide_parameters matches the production engine, so tests see the same exception text it produces.
-    engine = create_engine(connection, echo=False, hide_parameters=True)
+    engine = create_engine(_url(postgresql, MIGRATE_ROLE, TEST_ROLE_PASSWORD), echo=False, hide_parameters=True)
     translate_database_errors(engine)
     session = sessionmaker(autocommit=False, autoflush=False, bind=engine)()
 
@@ -155,6 +267,60 @@ def session(postgresql):
         yield session
     finally:
         session.close()
+        engine.dispose()
+
+
+@pytest.fixture
+def api_sessions(postgresql):
+    """A sessionmaker logged in as the api's role, configured like production's ``SessionLocal``."""
+    engine = create_engine(_url(postgresql, API_ROLE, TEST_ROLE_PASSWORD), hide_parameters=True)
+    translate_database_errors(engine)
+    yield sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    engine.dispose()
+
+
+@pytest.fixture
+def admin_session(postgresql):
+    """A superuser session, for the few setups no application role may run, such as creating a role.
+
+    Never make a request's assertions depend on it: anything it can do, the deployed api can't.
+    """
+    engine = create_engine(
+        _url(postgresql, postgresql.info.user, postgresql.info.password or None),
+        poolclass=NullPool,
+        hide_parameters=True,
+    )
+    translate_database_errors(engine)
+    session = sessionmaker(autocommit=False, autoflush=False, bind=engine)()
+    try:
+        yield session
+    finally:
+        session.close()
+        engine.dispose()
+
+
+@pytest.fixture
+def login_as(postgresql):
+    """Return a factory for engines that log in to the test database as a given role, on real connections."""
+    engines = []
+
+    def _login(role: str, database: str | None = None):
+        engine = create_engine(
+            URL.create(
+                "postgresql+psycopg2",
+                username=role,
+                password=TEST_ROLE_PASSWORD,
+                host=postgresql.info.host,
+                port=postgresql.info.port,
+                database=database or postgresql.info.dbname,
+            ),
+            poolclass=NullPool,
+        )
+        engines.append(engine)
+        return engine
+
+    yield _login
+    for engine in engines:
         engine.dispose()
 
 
@@ -329,122 +495,9 @@ def mock_publication_fetch(request, requests_mock):
     else:
         publications_to_mock = [raw_param]
 
-    mocked_publications = []
-
-    for publication_to_mock in publications_to_mock:
-        if publication_to_mock["dbName"] == "PubMed":
-            # minimal xml to pass validation
-            requests_mock.post(
-                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
-                text=f"""<?xml version="1.0"?>
-                <PubmedArticleSet>
-                <PubmedArticle>
-                    <MedlineCitation>
-                    <PMID Version="1">{publication_to_mock["identifier"]}</PMID>
-                    <Article>
-                        <Journal>
-                        <Title>test</Title>
-                        <JournalIssue>
-                            <PubDate>
-                            <Year>1999</Year>
-                            </PubDate>
-                        </JournalIssue>
-                        </Journal>
-                        <Abstract>
-                        <AbstractText>test</AbstractText>
-                        </Abstract>
-                    </Article>
-                    </MedlineCitation>
-                    <PubmedData>
-                    <ArticleIdList>
-                        <ArticleId IdType="doi">test</ArticleId>
-                    </ArticleIdList>
-                    </PubmedData>
-                </PubmedArticle>
-                </PubmedArticleSet>
-            """,
-            )
-
-            # Since 6 digit PubMed identifiers may also be valid bioRxiv identifiers, the code checks that this isn't also a valid bioxriv ID. We return nothing.
-            requests_mock.get(
-                f"https://api.biorxiv.org/details/medrxiv/10.1101/{publication_to_mock['identifier']}/na/json",
-                json={"collection": []},
-            )
-
-        elif publication_to_mock["dbName"] == "bioRxiv":
-            requests_mock.get(
-                f"https://api.biorxiv.org/details/biorxiv/10.1101/{publication_to_mock['identifier']}/na/json",
-                json={
-                    "collection": [
-                        {
-                            "title": "test biorxiv",
-                            "doi": "test:test:test",
-                            "category": "test3",
-                            "authors": "",
-                            "author_corresponding": "test6",
-                            "author_corresponding_institution": "test7",
-                            "date": "1999-12-31",
-                            "version": "test8",
-                            "type": "test9",
-                            "license": "test10",
-                            "jatsxml": "test11",
-                            "abstract": "test abstract",
-                            "published": "Preprint",
-                            "server": "test14",
-                        }
-                    ]
-                },
-            )
-        elif publication_to_mock["dbName"] == "medRxiv":
-            requests_mock.get(
-                f"https://api.biorxiv.org/details/medrxiv/10.1101/{publication_to_mock['identifier']}/na/json",
-                json={
-                    "collection": [
-                        {
-                            "title": "test1",
-                            "doi": "test2",
-                            "category": "test3",
-                            "authors": "test4; test5",
-                            "author_corresponding": "test6",
-                            "author_corresponding_institution": "test7",
-                            "date": "1999-12-31",
-                            "version": "test8",
-                            "type": "test9",
-                            "license": "test10",
-                            "jatsxml": "test11",
-                            "abstract": "test12",
-                            "published": "test13",
-                            "server": "test14",
-                        }
-                    ]
-                },
-            )
-        elif publication_to_mock["dbName"] == "Crossref":
-            requests_mock.get(
-                f"https://api.crossref.org/works/{publication_to_mock['identifier']}",
-                json={
-                    "status": "ok",
-                    "message-type": "work",
-                    "message-version": "1.0.0",
-                    "message": {
-                        "DOI": "10.10/1.2.3",
-                        "source": "Crossref",
-                        "title": ["Crossref test pub title"],
-                        "prefix": "10.10",
-                        "author": [
-                            {"given": "author", "family": "one", "sequence": "first", "affiliation": []},
-                            {"given": "author", "family": "two", "sequence": "additional", "affiliation": []},
-                        ],
-                        "container-title": ["American Heart Journal"],
-                        "abstract": "<jats:title>Abstract</jats:title><jats:p>text test</jats:p>",
-                        "URL": "http://dx.doi.org/10.10/1.2.3",
-                        "published": {"date-parts": [[2024, 5]]},
-                    },
-                },
-            )
-        mocked_publications.append(publication_to_mock)
+    fake_publication_fetch(requests_mock, publications_to_mock)
     # Return a single dict (original behavior) if only one was provided; otherwise the list.
-    return mocked_publications[0] if len(mocked_publications) == 1 else mocked_publications
+    return publications_to_mock[0] if len(publications_to_mock) == 1 else publications_to_mock
 
 
 # Automatically set MAVEDB_TEST_MODE=1 for unit tests, unset for integration tests.
@@ -475,13 +528,14 @@ names those), and ``on_conflict`` the UPDATE policy's USING expression on the ro
 
 
 @pytest.fixture
-def raise_insufficient_privilege(session):
+def raise_insufficient_privilege(admin_session):
     """Return a function that runs one of ``INSUFFICIENT_PRIVILEGE_FORMS`` as a role with no privileges.
 
-    The test suite connects as a superuser, which RLS ignores, so this switches to a fresh role and writes to
-    a scratch table with RLS enabled. Everything is created in the test's transaction and rolled back with
-    it. The role name is unique because roles are shared by every database on the server.
+    Creating a role takes a superuser, so this runs on ``admin_session``: it switches to a fresh role and
+    writes to a scratch table with RLS enabled. Everything is created in that session's transaction and
+    rolled back with it. The role name is unique because roles are shared by every database on the server.
     """
+    session = admin_session
     role = f"rls_probe_{os.urandom(4).hex()}"
     session.execute(text(f"CREATE ROLE {role} NOLOGIN"))
     session.execute(text("CREATE TABLE rls_probe (id integer PRIMARY KEY, note text)"))

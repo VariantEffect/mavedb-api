@@ -181,7 +181,7 @@ def get_score_calibration(
     )
     if not item:
         logger.debug("The requested score calibration does not exist", extra=logging_context())
-        raise HTTPException(status_code=404, detail="The requested score calibration does not exist")
+        raise HTTPException(status_code=404, detail=f"score calibration with URN '{urn}' not found")
 
     assert_permission(user_data, item, Action.READ)
     return _with_readable_replacement(item, principal, score_calibration.ScoreCalibrationDetailWithScoreSetUrn)
@@ -418,7 +418,10 @@ def create_score_calibration_route(
             select(ScoreCalibration).where(ScoreCalibration.urn == calibration.superseded_calibration_urn)
         )
         if predecessor is None:
-            raise HTTPException(status_code=404, detail="The requested score calibration does not exist")
+            raise HTTPException(
+                status_code=404,
+                detail=f"score calibration with URN '{calibration.superseded_calibration_urn}' not found",
+            )
         assert_permission(user_data, predecessor, Action.SUPERSEDE)
 
     if calibration.class_based and not classes_file:
@@ -653,7 +656,7 @@ def modify_score_calibration_route(
     )
     if not item:
         logger.debug("The requested score calibration does not exist", extra=logging_context())
-        raise HTTPException(status_code=404, detail="The requested score calibration does not exist")
+        raise HTTPException(status_code=404, detail=f"score calibration with URN '{urn}' not found")
 
     assert_permission(user_data, item, Action.UPDATE)
 
@@ -773,7 +776,7 @@ def delete_score_calibration_route(
     )
     if not item:
         logger.debug("The requested score calibration does not exist", extra=logging_context())
-        raise HTTPException(status_code=404, detail="The requested score calibration does not exist")
+        raise HTTPException(status_code=404, detail=f"score calibration with URN '{urn}' not found")
 
     assert_permission(user_data, item, Action.DELETE)
 
@@ -824,7 +827,7 @@ def delete_score_calibration_controls_route(
     ).one_or_none()
     if not item:
         logger.debug("The requested score calibration does not exist", extra=logging_context())
-        raise HTTPException(status_code=404, detail="The requested score calibration does not exist")
+        raise HTTPException(status_code=404, detail=f"score calibration with URN '{urn}' not found")
 
     assert_permission(user_data, item, Action.UPDATE)
 
@@ -868,7 +871,7 @@ def promote_score_calibration_to_primary_route(
     )
     if not item:
         logger.debug("The requested score calibration does not exist", extra=logging_context())
-        raise HTTPException(status_code=404, detail="The requested score calibration does not exist")
+        raise HTTPException(status_code=404, detail=f"score calibration with URN '{urn}' not found")
 
     # CHANGE_RANK admits score set contributors to community calibrations they may not READ. Only public
     # calibrations can be ranked, so asserting READ first refuses nothing legitimate and keeps this route
@@ -943,7 +946,7 @@ def demote_score_calibration_from_primary_route(
     )
     if not item:
         logger.debug("The requested score calibration does not exist", extra=logging_context())
-        raise HTTPException(status_code=404, detail="The requested score calibration does not exist")
+        raise HTTPException(status_code=404, detail=f"score calibration with URN '{urn}' not found")
 
     # CHANGE_RANK admits score set contributors to community calibrations they may not READ. Only public
     # calibrations can be ranked, so asserting READ first refuses nothing legitimate and keeps this route
@@ -991,7 +994,7 @@ def publish_score_calibration_route(
     )
     if not item:
         logger.debug("The requested score calibration does not exist", extra=logging_context())
-        raise HTTPException(status_code=404, detail="The requested score calibration does not exist")
+        raise HTTPException(status_code=404, detail=f"score calibration with URN '{urn}' not found")
 
     assert_permission(user_data, item, Action.PUBLISH)
 
@@ -1070,7 +1073,7 @@ def get_functional_classification_variants(
     )
     if not calibration:
         logger.debug("The requested score calibration does not exist", extra=logging_context())
-        raise HTTPException(status_code=404, detail="The requested score calibration does not exist")
+        raise HTTPException(status_code=404, detail=f"score calibration with URN '{urn}' not found")
 
     assert_permission(user_data, calibration, Action.READ)
 
@@ -1124,7 +1127,7 @@ def get_calibration_all_variants(
     )
     if not calibration:
         logger.debug("The requested score calibration does not exist", extra=logging_context())
-        raise HTTPException(status_code=404, detail="The requested score calibration does not exist")
+        raise HTTPException(status_code=404, detail=f"score calibration with URN '{urn}' not found")
 
     assert_permission(user_data, calibration, Action.READ)
 

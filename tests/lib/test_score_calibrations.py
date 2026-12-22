@@ -1339,6 +1339,7 @@ def test_cannot_promote_already_primary_calibration(setup_lib_db_with_score_set,
     existing_calibration = create_test_range_based_score_calibration_in_score_set(
         session, setup_lib_db_with_score_set.urn, test_user
     )
+    existing_calibration.private = False
     existing_calibration.primary = True
     session.add(existing_calibration)
     session.commit()
@@ -1663,6 +1664,7 @@ def test_demote_score_calibration_from_primary_marks_calibration_non_primary(
     existing_calibration = create_test_range_based_score_calibration_in_score_set(
         session, setup_lib_db_with_score_set.urn, test_user
     )
+    existing_calibration.private = False
     existing_calibration.primary = True
     session.add(existing_calibration)
     session.commit()
@@ -1691,6 +1693,7 @@ def test_demote_score_calibration_from_primary_user_is_set_as_modifier(
     existing_calibration = create_test_range_based_score_calibration_in_score_set(
         session, setup_lib_db_with_score_set.urn, test_user
     )
+    existing_calibration.private = False
     existing_calibration.primary = True
     session.add(existing_calibration)
     session.commit()
@@ -1721,6 +1724,7 @@ def test_demote_score_calibration_from_primary_does_not_commit_transaction(
     existing_calibration = create_test_range_based_score_calibration_in_score_set(
         session, setup_lib_db_with_score_set.urn, test_user
     )
+    existing_calibration.private = False
     existing_calibration.primary = True
     session.add(existing_calibration)
     session.commit()
@@ -1752,6 +1756,7 @@ def test_cannot_delete_primary_calibration(setup_lib_db_with_score_set, session,
     existing_calibration = create_test_range_based_score_calibration_in_score_set(
         session, setup_lib_db_with_score_set.urn, test_user
     )
+    existing_calibration.private = False
     existing_calibration.primary = True
     session.add(existing_calibration)
     session.commit()
