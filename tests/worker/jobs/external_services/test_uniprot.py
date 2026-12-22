@@ -4,7 +4,10 @@ import pytest
 
 pytest.importorskip("arq")
 
+import threading
 from unittest.mock import patch
+
+import requests
 
 from mavedb.lib.types.workflow import JobExecutionOutcome
 from mavedb.models.enums.job_pipeline import FailureCategory, JobStatus, PipelineStatus
@@ -204,6 +207,34 @@ class TestSubmitUniprotMappingJobsForScoreSetUnit:
         # Verify that the job metadata contains no submitted jobs
         session.refresh(sample_submit_uniprot_mapping_jobs_run)
         assert sample_submit_uniprot_mapping_jobs_run.metadata_["submitted_jobs"] == {}
+
+    async def test_submit_uniprot_mapping_jobs_failed_submission_leaves_its_accession_in_the_log_context(
+        self,
+        session,
+        mock_worker_ctx,
+        with_populated_domain_data,
+        with_submit_uniprot_mapping_job,
+        sample_submit_uniprot_mapping_jobs_run,
+        sample_score_set,
+    ):
+        sample_score_set.target_genes[0].post_mapped_metadata = {
+            "protein": {"sequence_accessions": [VALID_NT_ACCESSION]}
+        }
+        session.commit()
+        job_manager = JobManager(
+            db=session, redis=mock_worker_ctx["redis"], job_id=sample_submit_uniprot_mapping_jobs_run.id
+        )
+
+        with (
+            patch(
+                "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.submit_id_mapping",
+                side_effect=requests.exceptions.ReadTimeout(),
+            ),
+            pytest.raises(requests.exceptions.ReadTimeout),
+        ):
+            await submit_uniprot_mapping_jobs_for_score_set(mock_worker_ctx, 1, job_manager)
+
+        assert job_manager.logging_context()["uniprot_submission_accession"] == VALID_NT_ACCESSION_UNVERSIONED
 
     async def test_submit_uniprot_mapping_jobs_raises_dependent_job_not_available(
         self,
@@ -1108,6 +1139,73 @@ class TestPollUniprotMappingJobsForScoreSetUnit:
         # Verify the target gene uniprot id remains unchanged
         session.refresh(sample_score_set)
         assert sample_score_set.target_genes[0].uniprot_id_from_mapped_metadata is None
+
+    async def test_poll_uniprot_mapping_jobs_uniprot_calls_run_off_the_event_loop(
+        self,
+        session,
+        mock_worker_ctx,
+        with_populated_domain_data,
+        with_independent_polling_job_for_submission_run,
+        sample_score_set,
+        sample_polling_job_for_submission_run,
+    ):
+        sample_polling_job_for_submission_run.job_params["mapping_jobs"] = {
+            "1": {"job_id": "job_12345", "accession": VALID_NT_ACCESSION}
+        }
+        session.commit()
+        call_threads = []
+
+        def record_thread(*_):
+            call_threads.append(threading.get_ident())
+            return False
+
+        with patch(
+            "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
+            side_effect=record_thread,
+        ):
+            job_result = await poll_uniprot_mapping_jobs_for_score_set(
+                mock_worker_ctx,
+                1,
+                JobManager(
+                    db=session,
+                    redis=mock_worker_ctx["redis"],
+                    job_id=sample_polling_job_for_submission_run.id,
+                ),
+            )
+
+        assert job_result.status == JobStatus.FAILED
+        assert job_result.data["pending_target_genes"] == ["1"]
+        assert len(call_threads) == 1
+        assert call_threads[0] != threading.get_ident()
+
+    async def test_poll_uniprot_mapping_jobs_failed_poll_leaves_its_own_job_id_in_the_log_context(
+        self,
+        session,
+        mock_worker_ctx,
+        with_populated_domain_data,
+        with_independent_polling_job_for_submission_run,
+        sample_score_set,
+        sample_polling_job_for_submission_run,
+    ):
+        sample_polling_job_for_submission_run.job_params["mapping_jobs"] = {
+            "1": {"job_id": "job_1", "accession": VALID_NT_ACCESSION},
+            "2": {"job_id": "job_2", "accession": VALID_NT_ACCESSION},
+        }
+        session.commit()
+        job_manager = JobManager(
+            db=session, redis=mock_worker_ctx["redis"], job_id=sample_polling_job_for_submission_run.id
+        )
+
+        with (
+            patch(
+                "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
+                side_effect=[False, requests.exceptions.ReadTimeout()],
+            ),
+            pytest.raises(requests.exceptions.ReadTimeout),
+        ):
+            await poll_uniprot_mapping_jobs_for_score_set(mock_worker_ctx, 1, job_manager)
+
+        assert job_manager.logging_context()["uniprot_job_id"] == "job_2"
 
     async def test_poll_uniprot_mapping_jobs_no_results(
         self,

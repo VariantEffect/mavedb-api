@@ -2,9 +2,9 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
-import requests
 from requests.adapters import HTTPAdapter, Retry
 
+from mavedb.lib.http import TimeoutSession
 from mavedb.lib.logging.context import (
     append_to_logging_context,
     increment_logging_context,
@@ -21,6 +21,9 @@ class UniProtIDMappingAPI:
     """
     A class to interact with the UniProt REST API for ID mapping.
 
+    Every method blocks, on HTTP calls and on the wait between status polls, so an async caller runs
+    them in an executor.
+
     See: https://www.uniprot.org/help/id_mapping_prog
     """
 
@@ -33,7 +36,7 @@ class UniProtIDMappingAPI:
         self.polling_tries = polling_tries
 
         retries = Retry(total=5, backoff_factor=0.25, status_forcelist=[500, 502, 503, 504])
-        self.session = requests.Session()
+        self.session = TimeoutSession()
         self.session.mount("https://", HTTPAdapter(max_retries=retries))
 
     def submit_id_mapping(self, from_db: str, to_db: str, ids: List[str]) -> Optional[str]:

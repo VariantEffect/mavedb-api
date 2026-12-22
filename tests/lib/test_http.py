@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
-from mavedb.lib.http import request_with_backoff
+from mavedb.lib.http import DEFAULT_HTTP_TIMEOUT, TimeoutSession, request_with_backoff
 
 TEST_URL = "https://pytest.example.com/resource?token=secret"
 
@@ -39,6 +39,29 @@ def _send(*outcomes):
 def mock_sleep():
     with patch("mavedb.lib.http.time.sleep") as sleep:
         yield sleep
+
+
+class TestTimeoutSession:
+    def test_request_without_timeout_gets_default(self, requests_mock):
+        requests_mock.get(TEST_URL)
+
+        TimeoutSession().get(TEST_URL)
+
+        assert requests_mock.last_request.timeout == DEFAULT_HTTP_TIMEOUT
+
+    def test_request_without_timeout_gets_sessions_timeout(self, requests_mock):
+        requests_mock.post(TEST_URL)
+
+        TimeoutSession((1, 2)).post(TEST_URL)
+
+        assert requests_mock.last_request.timeout == (1, 2)
+
+    def test_request_with_timeout_keeps_its_own(self, requests_mock):
+        requests_mock.get(TEST_URL)
+
+        TimeoutSession((1, 2)).get(TEST_URL, timeout=(3, 4))
+
+        assert requests_mock.last_request.timeout == (3, 4)
 
 
 class TestRequestWithBackoff:

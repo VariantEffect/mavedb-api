@@ -108,6 +108,30 @@ class TestMapVariantsForScoreSetUnit:
         )
         assert len(annotation_statuses) == 0
 
+    async def test_map_variants_for_score_set_mapper_read_timeout_is_the_map_budget(
+        self,
+        session,
+        with_independent_processing_runs,
+        mock_worker_ctx,
+        sample_independent_variant_mapping_run,
+        sample_score_set,
+    ):
+        with patch(
+            "mavedb.worker.jobs.variant_processing.mapping.run_in_executor_with_logging_context",
+            new_callable=MagicMock,
+            return_value=self.dummy_mapping_output({}),
+        ) as mock_run_in_executor:
+            result = await map_variants_for_score_set(
+                mock_worker_ctx,
+                sample_independent_variant_mapping_run.id,
+                JobManager(session, mock_worker_ctx["redis"], sample_independent_variant_mapping_run.id),
+            )
+
+        assert result.status == JobStatus.FAILED
+        variant_count = session.query(Variant).filter(Variant.score_set_id == sample_score_set.id).count()
+        mapper_call = mock_run_in_executor.call_args.args[1]
+        assert mapper_call.keywords == {"read_timeout": _map_budget_seconds(variant_count)}
+
     async def test_map_variants_for_score_set_no_mapped_scores(
         self,
         session,

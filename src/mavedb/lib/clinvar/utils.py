@@ -18,12 +18,14 @@ from requests.adapters import HTTPAdapter
 from mavedb.lib.clinvar.constants import (
     CLINVAR_CACHE_DIR,
     CLINVAR_FIELDS_TO_KEEP,
+    CLINVAR_LOCK_TIMEOUT_SECONDS,
     CLINVAR_VARIATION_URL,
     NCBI_HTTP_TIMEOUT,
     NCBI_REQUEST_HEADERS,
     NCBI_RETRY_STRATEGY,
     TSV_VARIANT_ARCHIVE_BASE_URL,
 )
+from mavedb.lib.http import TimeoutSession
 
 _FIELDS_HASH = hashlib.sha256("|".join(CLINVAR_FIELDS_TO_KEEP).encode()).hexdigest()[:8]
 """Short hash of the kept fields, embedded in the cache filename so that adding/removing fields automatically invalidates stale caches. This ensures that if we change which fields we keep from the ClinVar TSV, we won't accidentally use old cached data that doesn't have the new fields."""
@@ -36,8 +38,8 @@ def clinvar_variation_url(variation_id: str) -> str:
     return f"{CLINVAR_VARIATION_URL}/{quote(variation_id, safe='')}/"
 
 
-def _ncbi_session() -> requests.Session:
-    session = requests.Session()
+def _ncbi_session() -> TimeoutSession:
+    session = TimeoutSession(NCBI_HTTP_TIMEOUT)
     session.headers.update(NCBI_REQUEST_HEADERS)
     adapter = HTTPAdapter(max_retries=NCBI_RETRY_STRATEGY)
     session.mount("https://", adapter)
@@ -148,7 +150,7 @@ def _fetch_parse_and_cache(
     CLINVAR_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     lock_file = CLINVAR_CACHE_DIR / f"variant_summary_{year}-{month:02d}.lock"
 
-    with FileLock(lock_file):
+    with FileLock(lock_file, timeout=CLINVAR_LOCK_TIMEOUT_SECONDS):
         # Re-check cache inside the lock — another worker may have populated it
         # while we were waiting.
         if cache_file.exists():

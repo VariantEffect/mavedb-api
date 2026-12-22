@@ -26,6 +26,10 @@ logger = logging.getLogger(__name__)
 GNOMAD_DB_NAME = "gnomAD"
 GNOMAD_DATA_VERSION = os.getenv("GNOMAD_DATA_VERSION", "v4.1")
 GNOMAD_BROWSER_URL = "https://gnomad.broadinstitute.org"
+GNOMAD_ATHENA_QUERY_TIMEOUT_SECONDS = float(os.getenv("GNOMAD_ATHENA_QUERY_TIMEOUT_SECONDS", "600"))
+"""Longest a job waits for its gnomAD rows from Athena, across every chunk of CAIDs it queries. One chunk took 6 s
+at the median and 65 s at worst over a week of production queries in December 2026. Kept under
+``PROGRESS_STALL_MINUTES`` (``worker/jobs/system/cleanup.py``), so a slow query fails before a job is marked stalled."""
 _CAID_LEADING_ZERO_RE = r"^(CA)0+([0-9])"
 """
 Strip leading zeros from a CAID's numeric portion, keeping at least one digit. 

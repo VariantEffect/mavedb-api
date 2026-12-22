@@ -1,4 +1,5 @@
 import logging
+import os
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -11,12 +12,39 @@ from mavedb.lib.logging.context import logging_context
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_HTTP_TIMEOUT = (
+    float(os.getenv("HTTP_CONNECT_TIMEOUT", "5")),
+    float(os.getenv("HTTP_READ_TIMEOUT", "60")),
+)
+"""(connect, read) timeout a ``TimeoutSession`` applies when neither it nor the call names one."""
+
 RETRYABLE_STATUSES = frozenset({429, *range(500, 600)})
 """Rate limits and server errors, which can succeed on a later attempt. Other 4xx won't."""
 RETRYABLE_EXCEPTIONS: tuple[type[requests.exceptions.RequestException], ...] = (
     requests.exceptions.ConnectionError,
     requests.exceptions.Timeout,
 )
+
+
+class TimeoutSession(requests.Session):  # noqa: TID251 - the one place that wraps it
+    """A ``requests.Session`` whose requests time out unless a call passes its own ``timeout``.
+
+    ``requests`` waits forever by default. In the worker a stalled upstream then holds a thread, a
+    process-pool slot or the event loop, and cancelling the job doesn't release it.
+
+    Args:
+        timeout: The (connect, read) timeout, in seconds, for calls that don't pass one.
+    """
+
+    def __init__(self, timeout: tuple[float, float] = DEFAULT_HTTP_TIMEOUT) -> None:
+        super().__init__()
+        self.timeout = timeout
+
+    def request(self, method, url, **kwargs) -> requests.Response:  # type: ignore[override]
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = self.timeout
+
+        return super().request(method, url, **kwargs)
 
 
 def request_with_backoff(

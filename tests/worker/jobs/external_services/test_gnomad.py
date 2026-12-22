@@ -4,6 +4,7 @@ import pytest
 
 pytest.importorskip("arq")
 
+import threading
 from unittest.mock import patch
 
 from sqlalchemy import select
@@ -146,6 +147,75 @@ class TestLinkGnomadVariantsUnit:
         assert isinstance(result, JobExecutionOutcome)
         assert result.status == JobStatus.SUCCEEDED
         mock_linking_method.assert_called_once()
+
+    async def test_link_gnomad_variants_athena_query_runs_off_the_event_loop(
+        self,
+        session,
+        with_populated_domain_data,
+        with_gnomad_linking_job,
+        mock_worker_ctx,
+        sample_link_gnomad_variants_run,
+        setup_sample_alleles_with_caid,
+        athena_engine,
+    ):
+        query_threads = []
+
+        def record_thread(*_):
+            query_threads.append(threading.get_ident())
+            return []
+
+        with (
+            patch(
+                "mavedb.worker.jobs.external_services.gnomad.gnomad_variant_data_for_caids",
+                side_effect=record_thread,
+            ),
+            patch("mavedb.worker.jobs.external_services.gnomad.athena.engine", athena_engine),
+        ):
+            result = await link_gnomad_variants(
+                mock_worker_ctx,
+                1,
+                JobManager(session, mock_worker_ctx["redis"], sample_link_gnomad_variants_run.id),
+            )
+
+        assert result.status == JobStatus.SUCCEEDED
+        assert len(query_threads) == 1
+        assert query_threads[0] != threading.get_ident()
+
+    async def test_link_gnomad_variants_athena_query_past_deadline_raises_timeout(
+        self,
+        session,
+        with_populated_domain_data,
+        with_gnomad_linking_job,
+        mock_worker_ctx,
+        sample_link_gnomad_variants_run,
+        setup_sample_alleles_with_caid,
+        athena_engine,
+    ):
+        release_query = threading.Event()
+
+        def stalled_query(*_):
+            release_query.wait(timeout=10)
+            return []
+
+        try:
+            with (
+                patch(
+                    "mavedb.worker.jobs.external_services.gnomad.gnomad_variant_data_for_caids",
+                    side_effect=stalled_query,
+                ),
+                patch("mavedb.worker.jobs.external_services.gnomad.athena.engine", athena_engine),
+                patch("mavedb.worker.jobs.external_services.gnomad.GNOMAD_ATHENA_QUERY_TIMEOUT_SECONDS", 0.05),
+            ):
+                with pytest.raises(TimeoutError, match="Athena did not return gnomAD variants"):
+                    await link_gnomad_variants(
+                        mock_worker_ctx,
+                        1,
+                        JobManager(session, mock_worker_ctx["redis"], sample_link_gnomad_variants_run.id),
+                    )
+        finally:
+            release_query.set()
+
+        assert session.scalars(select(GnomadAlleleLink)).all() == []
 
     async def test_link_gnomad_variants_propagates_exceptions(
         self,
