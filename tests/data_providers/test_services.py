@@ -11,6 +11,7 @@ pytest.importorskip("hgvs")
 pytest.importorskip("variant_annotation")
 
 from mavedb.data_providers.services import CDOT_REQUEST_TIMEOUT, StrictRESTDataProvider, cdot_rest
+from mavedb.lib.exceptions import CdotServiceError
 from mavedb.worker.lib.translation_ports import WorkerCoordinateTranslator
 
 CDOT_URL = "http://cdot.test"
@@ -47,11 +48,25 @@ def test_a_missing_transcript_is_none_and_cached(provider):
 def test_an_outage_raises_and_is_not_cached(provider):
     with requests_mock.Mocker() as m:
         m.get(TRANSCRIPT_URL, status_code=503)
-        with pytest.raises(requests.HTTPError):
+        with pytest.raises(CdotServiceError):
             provider._get_transcript(TRANSCRIPT)
 
         m.get(TRANSCRIPT_URL, json=MANE_TRANSCRIPT_DATA)
         assert provider._get_transcript(TRANSCRIPT) == MANE_TRANSCRIPT_DATA
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "answer",
+    [{"exc": requests.ConnectionError}, {"exc": requests.ReadTimeout}, {"text": "<html>not json</html>"}],
+    ids=["unreachable", "timeout", "invalid_json"],
+)
+def test_get_transcript_cdot_fails_to_answer_raises_service_error(provider, answer):
+    with requests_mock.Mocker() as m:
+        m.get(TRANSCRIPT_URL, **answer)
+
+        with pytest.raises(CdotServiceError):
+            provider._get_transcript(TRANSCRIPT)
 
 
 @pytest.mark.unit
@@ -69,7 +84,7 @@ def test_mane_select_lookup_raises_during_an_outage(provider):
     with requests_mock.Mocker() as m:
         m.get(REGION_URL, status_code=503)
 
-        with pytest.raises(requests.HTTPError):
+        with pytest.raises(CdotServiceError):
             coordinates.mane_select_transcript(GENOMIC_HGVS)
 
 

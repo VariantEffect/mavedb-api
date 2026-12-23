@@ -10,6 +10,7 @@ from unittest.mock import Mock
 from arq.constants import default_queue_name
 from sqlalchemy.exc import DBAPIError
 
+from mavedb.lib.exceptions import CdotServiceError
 from mavedb.lib.types.workflow import JobExecutionOutcome
 from mavedb.models.enums.job_pipeline import DependencyType, FailureCategory, JobStatus
 from mavedb.models.job_run import JobRun
@@ -150,6 +151,9 @@ class TestClassifyException:
     def test_connection_reset_error_returns_network_error(self):
         """ConnectionResetError is a subclass of ConnectionError, so isinstance matches."""
         assert classify_exception(ConnectionResetError("reset by peer")) == FailureCategory.NETWORK_ERROR
+
+    def test_classify_exception_cdot_outage_is_retryable(self):
+        assert classify_exception(CdotServiceError("cdot down")) in RETRYABLE_FAILURE_CATEGORIES
 
     def test_value_error_returns_unknown(self):
         assert classify_exception(ValueError("bad value")) == FailureCategory.UNKNOWN
