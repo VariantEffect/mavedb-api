@@ -11,12 +11,15 @@ cdot = pytest.importorskip("cdot")
 from mavedb.lib.http import DEFAULT_HTTP_TIMEOUT
 from mavedb.lib.logging.context import logging_context_scope
 from mavedb.lib.uniprot.constants import SWISS_PROT_ENTRY_TYPE, UNIPROT_ID_MAPPING_API_URL
-from mavedb.lib.uniprot.id_mapping import UniProtIDMappingAPI
+from mavedb.lib.uniprot.id_mapping import IdMappingJobState, UniProtIDMappingAPI
 from tests.helpers.constants import (
+    TEST_UNIPROT_EMPTY_RESULTS_RESPONSE,
+    TEST_UNIPROT_ERRORED_JOB_STATUS_RESPONSE,
     TEST_UNIPROT_FINISHED_JOB_STATUS_RESPONSE,
     TEST_UNIPROT_ID_FAILED_ID_MAPPING_RESPONSE,
     TEST_UNIPROT_ID_MAPPING_SWISS_PROT_RESPONSE,
     TEST_UNIPROT_JOB_ID,
+    TEST_UNIPROT_JOB_NOT_FOUND_RESPONSE,
     TEST_UNIPROT_JOB_SUBMISSION_ERROR_RESPONSE,
     TEST_UNIPROT_JOB_SUBMISSION_RESPONSE,
     TEST_UNIPROT_REDIRECT_RESPONSE,
@@ -95,7 +98,7 @@ def test_check_id_mapping_results_ready_finished(uniprot_id_mapping_api: UniProt
     with mock.patch.object(uniprot_id_mapping_api.session, "get") as mock_get:
         mock_get.return_value.json.return_value = TEST_UNIPROT_FINISHED_JOB_STATUS_RESPONSE
         mock_get.return_value.raise_for_status = mock.Mock()
-        assert uniprot_id_mapping_api.check_id_mapping_results_ready(VALID_NT_ACCESSION) is True
+        assert uniprot_id_mapping_api.check_id_mapping_results_ready(VALID_NT_ACCESSION) is IdMappingJobState.FINISHED
 
 
 def test_check_id_mapping_results_ready_not_finished(uniprot_id_mapping_api: UniProtIDMappingAPI):
@@ -103,21 +106,21 @@ def test_check_id_mapping_results_ready_not_finished(uniprot_id_mapping_api: Uni
         # First call: not finished, Second call: not finished
         mock_get.return_value.json.return_value = TEST_UNIPROT_RUNNING_JOB_STATUS_RESPONSE
         mock_get.return_value.raise_for_status = mock.Mock()
-        assert uniprot_id_mapping_api.check_id_mapping_results_ready(VALID_NT_ACCESSION) is False
+        assert uniprot_id_mapping_api.check_id_mapping_results_ready(VALID_NT_ACCESSION) is IdMappingJobState.PENDING
 
 
 def test_check_id_mapping_results_ready_results_key(uniprot_id_mapping_api: UniProtIDMappingAPI):
     with mock.patch.object(uniprot_id_mapping_api.session, "get") as mock_get:
         mock_get.return_value.json.return_value = TEST_UNIPROT_ID_MAPPING_SWISS_PROT_RESPONSE
         mock_get.return_value.raise_for_status = mock.Mock()
-        assert uniprot_id_mapping_api.check_id_mapping_results_ready(VALID_NT_ACCESSION) is True
+        assert uniprot_id_mapping_api.check_id_mapping_results_ready(VALID_NT_ACCESSION) is IdMappingJobState.FINISHED
 
 
 def test_check_id_mapping_results_ready_failed_ids(uniprot_id_mapping_api: UniProtIDMappingAPI):
     with mock.patch.object(uniprot_id_mapping_api.session, "get") as mock_get:
         mock_get.return_value.json.return_value = TEST_UNIPROT_ID_FAILED_ID_MAPPING_RESPONSE
         mock_get.return_value.raise_for_status = mock.Mock()
-        assert uniprot_id_mapping_api.check_id_mapping_results_ready(VALID_NT_ACCESSION) is True
+        assert uniprot_id_mapping_api.check_id_mapping_results_ready(VALID_NT_ACCESSION) is IdMappingJobState.FINISHED
 
 
 def test_check_id_mapping_results_ready_retry(uniprot_id_mapping_api: UniProtIDMappingAPI):
@@ -131,7 +134,7 @@ def test_check_id_mapping_results_ready_retry(uniprot_id_mapping_api: UniProtIDM
                 json=mock.Mock(return_value=TEST_UNIPROT_FINISHED_JOB_STATUS_RESPONSE), raise_for_status=mock.Mock()
             ),
         ]
-        assert uniprot_id_mapping_api.check_id_mapping_results_ready(VALID_NT_ACCESSION) is True
+        assert uniprot_id_mapping_api.check_id_mapping_results_ready(VALID_NT_ACCESSION) is IdMappingJobState.FINISHED
 
 
 def test_check_id_mapping_results_ready_retry_not_ready(uniprot_id_mapping_api: UniProtIDMappingAPI):
@@ -142,7 +145,7 @@ def test_check_id_mapping_results_ready_retry_not_ready(uniprot_id_mapping_api: 
                 json=mock.Mock(return_value=TEST_UNIPROT_RUNNING_JOB_STATUS_RESPONSE), raise_for_status=mock.Mock()
             )
         ] * (uniprot_id_mapping_api.polling_tries + 1)
-        assert uniprot_id_mapping_api.check_id_mapping_results_ready(VALID_NT_ACCESSION) is False
+        assert uniprot_id_mapping_api.check_id_mapping_results_ready(VALID_NT_ACCESSION) is IdMappingJobState.PENDING
 
 
 def test_check_id_mapping_results_ready_http_error(uniprot_id_mapping_api: UniProtIDMappingAPI):
@@ -167,6 +170,44 @@ def test_check_id_mapping_results_ready_http_error_on_retry(uniprot_id_mapping_a
 
         with pytest.raises(HTTPError):
             uniprot_id_mapping_api.check_id_mapping_results_ready(VALID_NT_ACCESSION)
+
+
+@pytest.mark.parametrize(
+    "status_code, body, expected_state",
+    [
+        (200, {"jobStatus": "NEW"}, IdMappingJobState.PENDING),
+        (400, TEST_UNIPROT_ERRORED_JOB_STATUS_RESPONSE, IdMappingJobState.FAILED),
+        (404, TEST_UNIPROT_JOB_NOT_FOUND_RESPONSE, IdMappingJobState.FAILED),
+        (200, {"jobStatus": "UNRECOGNISED"}, IdMappingJobState.FAILED),
+        (200, TEST_UNIPROT_EMPTY_RESULTS_RESPONSE, IdMappingJobState.EMPTY),
+        (200, {"results": [], "failedIds": [VALID_NT_ACCESSION]}, IdMappingJobState.FINISHED),
+    ],
+    ids=["new", "errored", "purged", "unrecognised status", "empty results", "genuine no-match"],
+)
+def test_check_id_mapping_results_ready_returns_the_jobs_state(
+    uniprot_id_mapping_api: UniProtIDMappingAPI, requests_mock, status_code, body, expected_state
+):
+    requests_mock.get(
+        f"{UNIPROT_ID_MAPPING_API_URL}/idmapping/status/{TEST_UNIPROT_JOB_ID}", status_code=status_code, json=body
+    )
+
+    assert uniprot_id_mapping_api.check_id_mapping_results_ready(TEST_UNIPROT_JOB_ID) is expected_state
+
+
+@pytest.mark.parametrize(
+    "response",
+    [{"json": {"messages": ["Invalid request"]}}, {"text": "<html>Bad Request</html>"}],
+    ids=["json", "not json"],
+)
+def test_check_id_mapping_results_ready_error_without_a_job_status_raises(
+    uniprot_id_mapping_api: UniProtIDMappingAPI, requests_mock, response
+):
+    requests_mock.get(
+        f"{UNIPROT_ID_MAPPING_API_URL}/idmapping/status/{TEST_UNIPROT_JOB_ID}", status_code=400, **response
+    )
+
+    with pytest.raises(HTTPError):
+        uniprot_id_mapping_api.check_id_mapping_results_ready(TEST_UNIPROT_JOB_ID)
 
 
 ### UniProtIDMappingAPI.get_id_mapping_results tests
