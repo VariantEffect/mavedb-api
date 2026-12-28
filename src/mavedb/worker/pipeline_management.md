@@ -240,6 +240,20 @@ When a job fails:
 6. If not retryable and the job is a **non-leaf** (other jobs depend on it): job stays `FAILED`, coordination marks pipeline as `FAILED`, cancels remaining jobs
 7. If not retryable and the job is a **leaf** (nothing depends on it): job stays `FAILED`, sibling jobs continue running, pipeline eventually settles to `PARTIAL`
 
+#### Which failures are retried
+
+`classify_exception()` gives an unhandled exception its failure category. A job that returns a failed outcome sets its own.
+
+| Failure | Category | Retried |
+|---|---|---|
+| HTTP 408, 429 or 5xx | `SERVICE_UNAVAILABLE` | Yes |
+| Any other HTTP 4xx | `DEPENDENCY_FAILURE` | No |
+| Request timeout | `TIMEOUT` | Yes |
+| Refused or dropped connection, or an `HTTPError` with no response | `NETWORK_ERROR` | Yes |
+| Mapping that runs past its time budget | `VRS_MAPPING_FAILED` | No, since another attempt would redo all of it and likely run out again |
+
+The mapper returns a 500 when it loses its connection to UTA, so mapping jobs retry a 500 like any other. VariantEffect/dcd_mapping2#123 tracks retrying that connection inside the mapper.
+
 ### Stalled Job Recovery
 
 The `cleanup_stalled_jobs` cron job (runs every 10 minutes) catches jobs stuck in intermediate states:

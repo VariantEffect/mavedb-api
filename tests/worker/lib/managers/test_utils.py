@@ -1,6 +1,7 @@
 # ruff: noqa: E402
 
 import pytest
+import requests
 
 pytest.importorskip("arq")
 
@@ -158,6 +159,42 @@ class TestClassifyException:
 
     def test_generic_exception_returns_unknown(self):
         assert classify_exception(Exception("generic")) == FailureCategory.UNKNOWN
+
+    @pytest.mark.parametrize(
+        "status, expected, retryable",
+        [
+            (404, FailureCategory.DEPENDENCY_FAILURE, False),
+            (408, FailureCategory.SERVICE_UNAVAILABLE, True),
+            (429, FailureCategory.SERVICE_UNAVAILABLE, True),
+            (500, FailureCategory.SERVICE_UNAVAILABLE, True),
+            (503, FailureCategory.SERVICE_UNAVAILABLE, True),
+        ],
+        ids=["404", "408", "429", "500", "503"],
+    )
+    def test_classify_exception_http_error_returns_category_for_its_status(self, status, expected, retryable):
+        response = requests.Response()
+        response.status_code = status
+
+        category = classify_exception(requests.exceptions.HTTPError(response=response))
+
+        assert category == expected
+        assert (category in RETRYABLE_FAILURE_CATEGORIES) is retryable
+
+    @pytest.mark.parametrize(
+        "exc, expected",
+        [
+            (requests.exceptions.HTTPError("no response"), FailureCategory.NETWORK_ERROR),
+            (requests.exceptions.ConnectTimeout("slow connect"), FailureCategory.TIMEOUT),
+            (requests.exceptions.ReadTimeout("slow read"), FailureCategory.TIMEOUT),
+            (requests.exceptions.ConnectionError("refused"), FailureCategory.NETWORK_ERROR),
+        ],
+        ids=["http_error_without_response", "connect_timeout", "read_timeout", "connection_error"],
+    )
+    def test_classify_exception_request_without_response_is_retryable(self, exc, expected):
+        category = classify_exception(exc)
+
+        assert category == expected
+        assert category in RETRYABLE_FAILURE_CATEGORIES
 
     @pytest.mark.parametrize(
         "form",

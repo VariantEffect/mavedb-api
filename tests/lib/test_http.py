@@ -67,8 +67,8 @@ class TestTimeoutSession:
 class TestRequestWithBackoff:
     @pytest.mark.parametrize(
         "transient",
-        [429, 500, 503, 524, requests.exceptions.ConnectionError("refused"), requests.exceptions.Timeout("slow")],
-        ids=["429", "500", "503", "524", "connection_error", "timeout"],
+        [408, 429, 500, 503, 524, requests.exceptions.ConnectionError("refused"), requests.exceptions.Timeout("slow")],
+        ids=["408", "429", "500", "503", "524", "connection_error", "timeout"],
     )
     def test_request_with_backoff_transient_failure_then_success_returns_response(self, mock_sleep, transient):
         send = _send(transient, 200)

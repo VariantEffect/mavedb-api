@@ -9,13 +9,14 @@ import contextlib
 from datetime import date
 from unittest.mock import MagicMock, patch
 
+import requests
 from sqlalchemy.exc import NoResultFound
 
 from mavedb.lib.mapping import EXCLUDED_PREMAPPED_ANNOTATION_KEYS
 from mavedb.lib.types.workflow import JobExecutionOutcome
 from mavedb.models.allele import Allele
 from mavedb.models.annotation_status import AnnotationStatus
-from mavedb.models.enums.job_pipeline import JobStatus, PipelineStatus
+from mavedb.models.enums.job_pipeline import FailureCategory, JobStatus, PipelineStatus
 from mavedb.models.enums.mapping_state import MappingState
 from mavedb.models.enums.sequence_level import SequenceLevel
 from mavedb.models.mapping_record import MappingRecord
@@ -2183,3 +2184,114 @@ async def test_map_variants_for_score_set_budget_timeout_fails_the_job(
         assert "budget" in str(caught)
     else:
         assert result.status == JobStatus.FAILED
+
+
+def _http_error(status_code):
+    response = requests.Response()
+    response.status_code = status_code
+    return requests.exceptions.HTTPError(f"{status_code} Error", response=response)
+
+
+async def _run_with_mapper_failure(ctx, job_run, exc):
+    """Run the mapping job, retry handling included, with the mapper call raising ``exc``."""
+
+    async def failing_map():
+        raise exc
+
+    with (
+        patch(
+            f"{MAP_MODULE}.run_in_executor_with_logging_context",
+            new_callable=MagicMock,
+            return_value=failing_map(),
+        ),
+        patch("mavedb.worker.lib.decorators.job_management.send_slack_job_error"),
+        patch("mavedb.worker.lib.decorators.job_management.send_slack_job_failure"),
+    ):
+        return await map_variants_for_score_set(ctx, job_run.id)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [
+        _http_error(500),
+        requests.exceptions.ConnectionError("connection refused"),
+        requests.exceptions.ConnectTimeout("no connection"),
+    ],
+    ids=["mapper_500", "connection_refused", "connect_timeout"],
+)
+async def test_map_variants_for_score_set_transient_mapper_failure_is_retried(
+    session,
+    with_independent_processing_runs,
+    mock_worker_ctx,
+    sample_independent_variant_mapping_run,
+    sample_score_set,
+    exc,
+):
+    await _run_with_mapper_failure(mock_worker_ctx, sample_independent_variant_mapping_run, exc)
+
+    session.refresh(sample_independent_variant_mapping_run)
+    assert sample_independent_variant_mapping_run.status == JobStatus.PENDING
+    assert sample_independent_variant_mapping_run.retry_count == 1
+    assert sample_score_set.mapping_state == MappingState.failed
+    assert "will be retried" in sample_score_set.mapping_errors["error_message"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [asyncio.TimeoutError(), requests.exceptions.ReadTimeout("no response")],
+    ids=["job_budget", "mapper_read_timeout"],
+)
+async def test_map_variants_for_score_set_exhausted_budget_is_not_retried(
+    session,
+    with_independent_processing_runs,
+    mock_worker_ctx,
+    sample_independent_variant_mapping_run,
+    sample_score_set,
+    exc,
+):
+    """The job's budget and the mapper call's read timeout are the same length, so either can end the call."""
+    result = await _run_with_mapper_failure(mock_worker_ctx, sample_independent_variant_mapping_run, exc)
+
+    session.refresh(sample_independent_variant_mapping_run)
+    assert result.status == JobStatus.FAILED
+    assert sample_independent_variant_mapping_run.status == JobStatus.FAILED
+    assert sample_independent_variant_mapping_run.failure_category == FailureCategory.VRS_MAPPING_FAILED
+    assert sample_independent_variant_mapping_run.retry_count == 0
+    assert sample_score_set.mapping_state == MappingState.failed
+    assert "will be retried" not in sample_score_set.mapping_errors["error_message"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc, retry_count, expected_category",
+    [
+        (_http_error(404), 0, FailureCategory.DEPENDENCY_FAILURE),
+        (_http_error(500), 3, FailureCategory.SERVICE_UNAVAILABLE),
+    ],
+    ids=["mapper_404", "out_of_retries"],
+)
+async def test_map_variants_for_score_set_final_mapper_failure_does_not_promise_a_retry(
+    session,
+    with_independent_processing_runs,
+    mock_worker_ctx,
+    sample_independent_variant_mapping_run,
+    sample_score_set,
+    exc,
+    retry_count,
+    expected_category,
+):
+    sample_independent_variant_mapping_run.retry_count = retry_count
+    session.commit()
+
+    await _run_with_mapper_failure(mock_worker_ctx, sample_independent_variant_mapping_run, exc)
+
+    session.refresh(sample_independent_variant_mapping_run)
+    assert sample_independent_variant_mapping_run.status == JobStatus.ERRORED
+    assert sample_independent_variant_mapping_run.failure_category == expected_category
+    assert sample_independent_variant_mapping_run.retry_count == retry_count
+    assert "will be retried" not in sample_score_set.mapping_errors["error_message"]

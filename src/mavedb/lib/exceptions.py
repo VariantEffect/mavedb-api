@@ -184,6 +184,12 @@ class NonexistentMappingReferenceError(ValueError):
     pass
 
 
+class MappingBudgetExceededError(TimeoutError):
+    """Raised when the mapping service doesn't return within a score set's time budget"""
+
+    pass
+
+
 class MappingEnqueueError(ValueError):
     """Raised when a mapping job fails to be enqueued despite appearing as if it should have been"""
 

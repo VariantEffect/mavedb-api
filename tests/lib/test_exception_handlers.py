@@ -85,6 +85,7 @@ UNMAPPED = {
     mavedb.lib.exceptions.EmptyTaxonomySearchError,
     mavedb.lib.exceptions.LDHSubmissionFailureError,
     mavedb.lib.exceptions.LinkingEnqueueError,
+    mavedb.lib.exceptions.MappingBudgetExceededError,
     mavedb.lib.exceptions.MappingEnqueueError,
     mavedb.lib.exceptions.NCBITaxonomyNotFoundError,
     mavedb.lib.exceptions.NoMappedVariantsError,
