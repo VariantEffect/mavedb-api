@@ -31,6 +31,7 @@ VARIANT_SUBJECT_TYPES = (
     AnnotationType.VRS_MAPPING.value,
     AnnotationType.CROSS_LEVEL_TRANSLATION.value,
     AnnotationType.LDH_SUBMISSION.value,
+    AnnotationType.PRE_MAPPED_VRS.value,
 )
 """annotation_type values whose subject is the variant (variant_id set, allele_id null)"""
 
@@ -60,6 +61,8 @@ CAID_INDEPENDENT_TYPES = (
     AnnotationType.CLINGEN_ALLELE_ID.value,
     AnnotationType.VEP_FUNCTIONAL_CONSEQUENCE.value,
     AnnotationType.LDH_SUBMISSION.value,
+    # Minted from the variant's own HGVS against its target's sequence; no allele, so no CAID (#795).
+    AnnotationType.PRE_MAPPED_VRS.value,
 )
 """annotation_type values whose checks don't depend on the CAID. Every type is in this or
 :data:`CAID_MATCHED_TYPES`, so a new type has to be classified."""

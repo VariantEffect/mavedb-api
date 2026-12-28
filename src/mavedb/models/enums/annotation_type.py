@@ -28,3 +28,6 @@ class AnnotationType(str, Enum):
 
     LDH_SUBMISSION = "ldh_submission"
     """Was this variant submitted to ClinGen's Linked Data Hub?"""
+
+    PRE_MAPPED_VRS = "pre_mapped_vrs"
+    """Could MaveDB mint this variant's submitted-level VRS from its own HGVS? Independent of the mapper."""

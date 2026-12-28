@@ -8,20 +8,27 @@ import math
 from datetime import date, timedelta
 from unittest.mock import ANY, call, patch
 
+from mavedb.lib import pre_mapped_vrs
 from mavedb.lib.mondo import get_generic_disease_term
+from mavedb.lib.seqrepo import SequenceNotFoundError
 from mavedb.models.annotation_status import AnnotationStatus
 from mavedb.models.calibration_control import CalibrationControl
 from mavedb.models.enums.annotation_type import AnnotationType
 from mavedb.models.enums.calibration_control_status import CalibrationControlStatus
 from mavedb.models.enums.disposition import Disposition
+from mavedb.models.enums.event_reason import EventReason
 from mavedb.models.enums.job_pipeline import JobStatus, PipelineStatus
 from mavedb.models.enums.mapping_state import MappingState
 from mavedb.models.enums.processing_state import ProcessingState
+from mavedb.models.enums.status_kind import StatusKind
+from mavedb.models.enums.submitted_level import SubmittedLevel
 from mavedb.models.job_run import JobRun
 from mavedb.models.mapping_record import MappingRecord
 from mavedb.models.pipeline import Pipeline
 from mavedb.models.score_calibration import ScoreCalibration
 from mavedb.models.score_calibration_functional_classification import ScoreCalibrationFunctionalClassification
+from mavedb.models.target_accession import TargetAccession
+from mavedb.models.target_gene import TargetGene
 from mavedb.models.variant import Variant
 from mavedb.worker.jobs.variant_processing.creation import create_variants_for_score_set
 from mavedb.worker.lib.managers.job_manager import JobManager
@@ -587,6 +594,156 @@ class TestCreateVariantsForScoreSetIntegration:
         )
         assert job_run.progress_current == 100
         assert job_run.status == JobStatus.SUCCEEDED
+
+    async def test_create_variants_for_score_set_mints_pre_mapped_vrs_and_records_one_event_per_variant(
+        self,
+        session,
+        with_independent_processing_runs,
+        with_populated_domain_data,
+        mock_worker_ctx,
+        mock_s3_client,
+        sample_score_dataframe,
+        sample_count_dataframe,
+        create_variants_sample_params,
+        sample_score_set,
+        sample_independent_variant_creation_run,
+    ):
+        """A mix of mintable and non-mintable variants: the job succeeds, every variant is created
+        regardless of its minting outcome, and each gets exactly one pre_mapped_vrs event whose
+        disposition/reason matches the outcome (#870 acceptance criteria).
+
+        validate_and_standardize_dataframe_pair/create_variants_data are mocked, as in
+        test_create_variants_for_score_set_calls_s3_client_with_correct_parameters above: upload
+        validation itself already rejects a bare _wt/_sy and an unqualified accession prefix, so the
+        only way to get this exact mix of outcomes in front of the job is to hand it pre-built
+        VariantData directly, the way #871's backfill will encounter it in already-stored rows.
+        """
+        accession_target = TargetGene(
+            name="Accession Target",
+            category="protein_coding",
+            target_accession=TargetAccession(accession="NM_TEST.1", assembly="GRCh38", gene="TEST"),
+        )
+        sample_score_set.target_genes.append(accession_target)
+        session.add(sample_score_set)
+        session.commit()
+
+        pre_mapped_vrs._cached_refget.cache_clear()
+
+        def _fake_resolve_refget(seqrepo, accession):
+            raise SequenceNotFoundError(f"SeqRepo has no sequence for accession {accession!r}.")
+
+        mocked_variants_data = [
+            {
+                "hgvs_nt": "Sample Gene:c.1A>T",
+                "hgvs_splice": None,
+                "hgvs_pro": "Sample Gene:p.Met1Leu",
+                "data": {"score_data": {"score": 0.3}, "count_data": {}},
+            },
+            {
+                "hgvs_nt": "_wt",
+                "hgvs_splice": None,
+                "hgvs_pro": None,
+                "data": {"score_data": {"score": 0.0}, "count_data": {}},
+            },
+            {
+                "hgvs_nt": "NM_TEST.1:n.100+5A>G",
+                "hgvs_splice": None,
+                "hgvs_pro": None,
+                "data": {"score_data": {"score": 0.1}, "count_data": {}},
+            },
+            {
+                "hgvs_nt": "NM_TEST.1:n.1A>G",
+                "hgvs_splice": None,
+                "hgvs_pro": None,
+                "data": {"score_data": {"score": 0.2}, "count_data": {}},
+            },
+        ]
+
+        with (
+            patch.object(mock_s3_client, "download_fileobj", return_value=None),
+            patch(
+                "mavedb.worker.jobs.variant_processing.creation.pd.read_csv",
+                side_effect=[sample_score_dataframe, sample_count_dataframe],
+            ),
+            patch(
+                "mavedb.worker.jobs.variant_processing.creation.validate_and_standardize_dataframe_pair",
+                return_value=(
+                    sample_score_dataframe,
+                    sample_count_dataframe,
+                    create_variants_sample_params["score_columns_metadata"],
+                    create_variants_sample_params["count_columns_metadata"],
+                ),
+            ),
+            patch(
+                "mavedb.worker.jobs.variant_processing.creation.create_variants_data",
+                return_value=mocked_variants_data,
+            ),
+            patch.object(pre_mapped_vrs, "resolve_refget", _fake_resolve_refget),
+        ):
+            await create_variants_for_score_set(mock_worker_ctx, sample_independent_variant_creation_run.id)
+
+        created_variants = session.query(Variant).filter(Variant.score_set_id == sample_score_set.id).all()
+        assert len(created_variants) == len(mocked_variants_data)
+
+        session.refresh(sample_score_set)
+        assert sample_score_set.processing_state == ProcessingState.success
+
+        by_hgvs_nt = {v.hgvs_nt: v for v in created_variants}
+        mintable = by_hgvs_nt["Sample Gene:c.1A>T"]
+        no_hgvs = by_hgvs_nt["_wt"]
+        intronic = by_hgvs_nt["NM_TEST.1:n.100+5A>G"]
+        unresolved = by_hgvs_nt["NM_TEST.1:n.1A>G"]
+
+        # Every variant with an hgvs_nt/hgvs_pro gets submitted_level, whether or not minting succeeded.
+        assert mintable.submitted_level == SubmittedLevel.coding
+        assert intronic.submitted_level == SubmittedLevel.noncoding
+        assert unresolved.submitted_level == SubmittedLevel.noncoding
+        assert no_hgvs.submitted_level is None  # "_wt" names no real coordinate type
+
+        assert mintable.pre_mapped_vrs is not None
+        assert mintable.pre_mapped_vrs_digest is not None
+        assert mintable.pre_mapped_vrs_version is not None
+
+        for variant in (no_hgvs, intronic, unresolved):
+            assert variant.pre_mapped_vrs is None
+            assert variant.pre_mapped_vrs_digest is None
+            assert variant.pre_mapped_vrs_version is None
+
+        statuses = (
+            session.query(AnnotationStatus)
+            .filter(
+                AnnotationStatus.annotation_type == AnnotationType.PRE_MAPPED_VRS,
+                AnnotationStatus.variant_id.in_([v.id for v in created_variants]),
+                AnnotationStatus.current,
+            )
+            .all()
+        )
+        # One live status per variant: a first upload has nothing to supersede, and no variant fills both
+        # the outcome and the failure slot on its first check.
+        statuses_by_variant_id = {s.variant_id: s for s in statuses}
+        assert len(statuses_by_variant_id) == len(created_variants)
+
+        mintable_status = statuses_by_variant_id[mintable.id]
+        assert mintable_status.disposition == Disposition.PRESENT
+        assert mintable_status.reason == EventReason.CREATED.value
+        assert mintable_status.kind == StatusKind.OUTCOME.value
+        assert mintable_status.source_version is not None
+
+        no_hgvs_status = statuses_by_variant_id[no_hgvs.id]
+        assert no_hgvs_status.disposition == Disposition.NOT_APPLICABLE
+        assert no_hgvs_status.reason == EventReason.NO_HGVS.value
+
+        intronic_status = statuses_by_variant_id[intronic.id]
+        assert intronic_status.disposition == Disposition.NOT_APPLICABLE
+        assert intronic_status.reason == EventReason.NOT_ON_SEQUENCE.value
+        assert intronic_status.status_metadata is not None and "error_message" in intronic_status.status_metadata
+
+        unresolved_status = statuses_by_variant_id[unresolved.id]
+        assert unresolved_status.disposition == Disposition.FAILED
+        assert unresolved_status.reason == EventReason.SEQUENCE_UNRESOLVED.value
+        assert unresolved_status.kind == StatusKind.FAILURE.value
+        assert unresolved_status.failing_since is not None
+        assert unresolved_status.status_metadata is not None and "error_message" in unresolved_status.status_metadata
 
     async def test_create_variants_for_score_set_pipeline_job(
         self,

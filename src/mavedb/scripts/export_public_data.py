@@ -229,8 +229,9 @@ def vrs_ndjson(db: Session, score_set: ScoreSet) -> str:
     `GET /variants/{urn}` serves. Its own artifact rather than CSV columns because these are nested
     objects; join to `annotations.csv` on `mavedb.post_mapped_vrs_id`.
 
-    `pre_mapped` is the assayed-level VRS on the target's own reference; `post_mapped` is the measured
-    allele lifted to a genomic or transcript reference. `categorical_variant` is spec-pure Cat-VRS (no
+    `pre_mapped` is the submitted-level VRS minted from the depositor's own HGVS on the target's own
+    reference (null where minting did not succeed); `post_mapped` is the measured allele lifted to a
+    genomic or transcript reference. `categorical_variant` is spec-pure Cat-VRS (no
     MaveDB fields), anchored on the measured allele with the derived alleles as members — null when
     there's no hydratable authoritative allele.
 
@@ -254,7 +255,9 @@ def vrs_ndjson(db: Session, score_set: ScoreSet) -> str:
             json.dumps(
                 {
                     "variant_urn": variant.urn,
-                    "pre_mapped": entry.record.pre_mapped if entry is not None else None,
+                    # The variant's own minted pre-mapped VRS (#872), not the mapper's. Still one line
+                    # per mapped variant: what each line carries changed, not which variants appear.
+                    "pre_mapped": variant.pre_mapped_vrs,
                     "post_mapped": authoritative.post_mapped if authoritative is not None else None,
                     "categorical_variant": (
                         transit.categorical_variant.model_dump(mode="json", exclude_none=True)

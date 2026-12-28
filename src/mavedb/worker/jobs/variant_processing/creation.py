@@ -7,11 +7,22 @@ pipeline including data validation, standardization, and database persistence.
 
 import io
 import logging
+from typing import Optional, cast
 
 import pandas as pd
 from sqlalchemy import delete, null, select
 
 from mavedb.data_providers.services import CSV_UPLOAD_S3_BUCKET_NAME, RESTDataProvider, s3_client
+from mavedb.lib.annotation_status_manager import AnnotationStatusManager
+from mavedb.lib.mave.constants import HGVS_NT_COLUMN, HGVS_PRO_COLUMN
+from mavedb.lib.pre_mapped_vrs import (
+    MintFailure,
+    MintResult,
+    classify_mint_outcome,
+    mint_variant,
+    minted_columns,
+    submitted_level,
+)
 from mavedb.lib.score_calibrations import (
     restore_calibration_variant_links,
     snapshot_calibration_variant_links,
@@ -23,6 +34,7 @@ from mavedb.lib.types.workflow import JobExecutionOutcome
 from mavedb.lib.validation.dataframe.dataframe import validate_and_standardize_dataframe_pair
 from mavedb.lib.validation.exceptions import ValidationError
 from mavedb.models.calibration_control import CalibrationControl
+from mavedb.models.enums.annotation_type import AnnotationType
 from mavedb.models.enums.job_pipeline import FailureCategory
 from mavedb.models.enums.mapping_state import MappingState
 from mavedb.models.enums.processing_state import ProcessingState
@@ -226,8 +238,59 @@ async def create_variants_for_score_set(ctx: dict, job_id: int, job_manager: Job
             job_manager.db.refresh(score_set)
 
         variants_data = create_variants_data(validated_scores, validated_counts, None)
+
+        # Mint before create_variants so each dict carries its pre_mapped_vrs* columns into the same
+        # insert. submitted_level records what was submitted regardless of whether minting succeeded;
+        # the mint_outcomes kept alongside each entry drive the pre_mapped_vrs annotation event below,
+        # once the variants have ids. A minting failure never raises here -- mint_variant returns a
+        # MintFailure instead -- so it can never fail this upload.
+        seqrepo = getattr(ctx["seqrepo"], "sr", None)
+        mint_outcomes: list[tuple[Optional[str], Optional[str], MintResult | MintFailure]] = []
+        for variant_data in variants_data:
+            # VariantData's declared value type (Optional[dict]) is imprecise for these two keys,
+            # which are the submitted HGVS strings, not nested data dicts.
+            variant_hgvs_nt = cast(Optional[str], variant_data.get(HGVS_NT_COLUMN))
+            variant_hgvs_pro = cast(Optional[str], variant_data.get(HGVS_PRO_COLUMN))
+            variant_data["submitted_level"] = submitted_level(variant_hgvs_nt, variant_hgvs_pro)  # type: ignore[assignment]
+
+            outcome = mint_variant(
+                variant_hgvs_nt,
+                variant_hgvs_pro,
+                score_set.target_genes,
+                hdp=hdp,
+                data_proxy=ctx["seqrepo"],
+                seqrepo=seqrepo,
+            )
+            mint_outcomes.append((variant_hgvs_nt, variant_hgvs_pro, outcome))
+            if isinstance(outcome, MintResult):
+                variant_data.update(minted_columns(outcome))  # type: ignore[arg-type]
+
         score_set.score_distribution = summarize_variant_data(variant["data"] for variant in variants_data)
         create_variants(job_manager.db, score_set, variants_data)
+
+        # create_variants uses bulk_save_objects, which doesn't populate ids, and assigns urns in
+        # variants_data order, so variant_number order realigns the new rows with mint_outcomes.
+        job_manager.db.flush()
+        new_variant_ids = (
+            job_manager.db.execute(
+                select(Variant.id).where(Variant.score_set_id == score_set.id).order_by(Variant.variant_number)
+            )
+            .scalars()
+            .all()
+        )
+
+        annotation_manager = AnnotationStatusManager(job_manager.db, job_run_id=job.id)
+        for variant_id, (mint_hgvs_nt, mint_hgvs_pro, outcome) in zip(new_variant_ids, mint_outcomes):
+            disposition, reason = classify_mint_outcome(mint_hgvs_nt, mint_hgvs_pro, outcome)
+            annotation_manager.report(
+                AnnotationType.PRE_MAPPED_VRS,
+                variant_id=variant_id,
+                disposition=disposition,
+                reason=reason.value,
+                source_version=outcome.vrs_version if isinstance(outcome, MintResult) else None,
+                metadata=None if isinstance(outcome, MintResult) else {"error_message": str(outcome.error)},
+            )
+        annotation_manager.flush()
 
         # Scoped to the replacement path above: only links the delete broke need re-establishing, so a
         # first upload leaves calibrations alone. An empty snapshot is not the same as nothing to do,

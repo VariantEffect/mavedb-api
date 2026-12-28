@@ -56,10 +56,15 @@ class AlleleRefgetMismatchError(ValueError):
 
 
 def _hgvs_syntax(hgvs: str) -> Syntax:
-    """Map an HGVS string to its VRS Expression syntax via the type letter after the accession."""
-    _, _, rest = hgvs.partition(":")
+    """Map an HGVS string to its VRS Expression syntax via the type letter after the accession.
+
+    A sequence-target variant has no accession prefix (``c.1A>G`` rather than ``NM_123.4:c.1A>G``),
+    so the type letter is read from the start of the string itself when there's no ``:`` to split on.
+    """
+    _, sep, rest = hgvs.partition(":")
+    type_letter = (rest if sep else hgvs)[:1]
     try:
-        return _HGVS_SYNTAX_BY_TYPE[rest[:1]]
+        return _HGVS_SYNTAX_BY_TYPE[type_letter]
     except KeyError:
         raise ValueError(f"Cannot determine HGVS syntax for {hgvs!r}")
 

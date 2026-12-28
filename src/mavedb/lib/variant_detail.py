@@ -25,6 +25,7 @@ from mavedb.lib.cat_vrs import build_categorical_variant, is_projection_partner,
 from mavedb.lib.score_calibrations import calibration_preference_key, classifications_by_variant
 from mavedb.lib.score_set_variants import MappedTriple, mapped_triple
 from mavedb.models.enums.sequence_level import NUCLEOTIDE_LEVELS, SequenceLevel
+from mavedb.models.enums.submitted_level import SubmittedLevel
 from mavedb.models.score_calibration_functional_classification import ScoreCalibrationFunctionalClassification
 from mavedb.models.score_set import ScoreSet
 from mavedb.models.variant import Variant
@@ -138,11 +139,17 @@ def _classifications_by_variant(
     }
 
 
-def _submitted_assay_level_hgvs(variant: Variant, assay_level: Optional[SequenceLevel]) -> Optional[str]:
-    """Depositor-submitted HGVS in the variant's assay frame: ``hgvs_pro`` for a protein assay,
-    otherwise ``hgvs_nt`` (genomic and coding assays share this column; ``hgvs_splice`` is never an
-    index column)."""
-    if assay_level == SequenceLevel.protein.value:
+def _submitted_hgvs(variant: Variant) -> Optional[str]:
+    """The depositor-submitted HGVS the variant's own ``submitted_level`` names: ``hgvs_pro`` for a
+    protein submission, otherwise ``hgvs_nt`` (genomic and coding submissions share that column;
+    ``hgvs_splice`` is never an index column).
+
+    Keyed off what was submitted rather than the mapper's alignment layer (#872), so this and
+    ``pre_mapped`` — minted from the same column — can't disagree about which string the variant is.
+    A variant the mapper never reached still has a ``targetHgvs``, and a protein-only one no longer
+    reads the null ``hgvs_nt``. ``assayLevel`` and ``referenceHgvs`` stay mapping facts.
+    """
+    if variant.submitted_level == SubmittedLevel.protein:
         return variant.hgvs_pro
     return variant.hgvs_nt
 
@@ -289,11 +296,14 @@ def _assemble_variant_detail(
         counts=counts,
         classifications=classifications,
         assay_level=assay_level,
-        target_hgvs=_submitted_assay_level_hgvs(variant, assay_level),
+        target_hgvs=_submitted_hgvs(variant),
         reference_hgvs=reference_hgvs,
         assay_level_digest=assay_level_digest,
         clingen_allele_id=clingen_allele_id,
-        pre_mapped=record.pre_mapped if record is not None else None,
+        # The minted pre-mapped VRS, not the mapper's (#872): it exists for every variant, mapped or
+        # not, and comes from the same submitted column as target_hgvs above. The mapper's own value
+        # stays on the mapping record as mapping history.
+        pre_mapped=variant.pre_mapped_vrs,
         post_mapped=authoritative.allele.post_mapped if authoritative is not None else None,
         molecular_representation=molecular_representation,
         mode=mode,

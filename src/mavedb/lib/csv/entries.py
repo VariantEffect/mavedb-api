@@ -199,6 +199,26 @@ def score_sets_have_current_mappings(
     )
 
 
+def score_sets_have_minted_pre_mapped_vrs(db: Session, score_set_ids: Sequence[int]) -> bool:
+    """Whether any variant in these score sets carries a minted pre-mapped VRS digest.
+
+    The ``mavedb`` namespace is otherwise gated on there being a mapping, but its ``pre_mapped_vrs_id``
+    column is minted onto the variant (#872) and exists without one. No ``as_of``: the minted columns
+    are current-state, with no history to reconstruct.
+    """
+    if not score_set_ids:
+        return False
+
+    return (
+        db.scalars(
+            select(Variant.id)
+            .where(Variant.score_set_id.in_(score_set_ids), Variant.pre_mapped_vrs_digest.isnot(None))
+            .limit(1)
+        ).first()
+        is not None
+    )
+
+
 def clinvar_release_namespaces(
     db: Session, score_set_ids: Sequence[int], *, as_of: Optional[datetime] = None
 ) -> list[str]:
