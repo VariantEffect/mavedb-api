@@ -18,7 +18,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from mavedb.lib.logging.context import run_in_executor_with_logging_context
 from mavedb.lib.mapping import extract_ids_from_post_mapped_metadata
 from mavedb.lib.types.workflow import JobExecutionOutcome
-from mavedb.lib.uniprot.id_mapping import UniProtIDMappingAPI
+from mavedb.lib.uniprot.id_mapping import IdMappingJobState, UniProtIDMappingAPI
 from mavedb.lib.uniprot.utils import id_mapping_query_accession, infer_db_name_from_sequence_accession
 from mavedb.models.enums.job_pipeline import FailureCategory
 from mavedb.models.job_dependency import JobDependency
@@ -192,6 +192,17 @@ async def submit_uniprot_mapping_jobs_for_score_set(
     return JobExecutionOutcome.succeeded(data={"jobs_submitted": len(mapping_jobs)})
 
 
+def _pending_reason(pending_jobs: list[str], unsuccessful_jobs: dict[str, IdMappingJobState]) -> str:
+    """Say why genes have no UniProt results yet, naming UniProt's own failures as such."""
+    states = list(unsuccessful_jobs.values())
+    counts = {
+        "UniProt mapping job errored": states.count(IdMappingJobState.FAILED),
+        "UniProt mapping job returned an empty result": states.count(IdMappingJobState.EMPTY),
+        "UniProt results not ready": len(pending_jobs) - len(states),
+    }
+    return " ".join(f"{problem} for {count} target gene(s)." for problem, count in counts.items() if count)
+
+
 @with_pipeline_management
 async def poll_uniprot_mapping_jobs_for_score_set(
     ctx: dict, job_id: int, job_manager: JobManager
@@ -211,6 +222,8 @@ async def poll_uniprot_mapping_jobs_for_score_set(
     Side Effects:
         - Polls UniProt ID mapping jobs for each target gene in the ScoreSet.
         - Updates target genes with mapped UniProt IDs in the database.
+        - Resubmits UniProt jobs that failed or came back empty, and points `mapping_jobs` at the new
+          UniProt job IDs so that this job's next attempt polls those.
 
     TODO(#646): Split mapping jobs into one per target gene so that polling can be more granular.
 
@@ -251,6 +264,8 @@ async def poll_uniprot_mapping_jobs_for_score_set(
     # Poll each mapping job and update target genes with UniProt IDs
     uniprot_api = UniProtIDMappingAPI()
     pending_jobs = []
+    unsuccessful_jobs: dict[str, IdMappingJobState] = {}
+    resubmitted_jobs: dict[str, MappingJob] = {}
     failed_genes: dict[str, str] = {}
     for target_gene_id, mapping_job in mapping_jobs.items():
         mapping_job_id = mapping_job["job_id"]
@@ -267,15 +282,45 @@ async def poll_uniprot_mapping_jobs_for_score_set(
 
         # Check if the mapping job is ready
         # The client blocks on HTTP and sleeps between status polls, so it runs off the event loop.
-        results_ready = await run_in_executor_with_logging_context(
+        job_state = await run_in_executor_with_logging_context(
             None, functools.partial(uniprot_api.check_id_mapping_results_ready, mapping_job_id)
         )
-        if not results_ready:
+        if job_state is IdMappingJobState.PENDING:
             logger.warning(
                 msg=f"Job {mapping_job_id} not ready. Will retry polling.",
                 extra=job_manager.logging_context(),
             )
             pending_jobs.append(target_gene_id)
+            continue
+
+        if job_state is not IdMappingJobState.FINISHED:
+            # Resubmit even on this job's last attempt: every score set that maps this accession shares the UniProt job.
+            accession = mapping_job["accession"]
+
+            # UniProt derives job IDs from the request, so repeating it returns the same empty job. Listing the
+            # accession twice gets a new job with the same results. If that stops working, the job just fails.
+            ids = [accession, accession] if job_state is IdMappingJobState.EMPTY else [accession]
+            job_manager.save_to_context({"uniprot_submission_accession": accession}, overwrite=True)
+            new_job_id = await run_in_executor_with_logging_context(
+                None,
+                functools.partial(
+                    uniprot_api.submit_id_mapping,
+                    infer_db_name_from_sequence_accession(accession),
+                    "UniProtKB",
+                    ids,
+                ),
+            )
+            logger.warning(
+                msg=f"UniProt job {mapping_job_id} is {job_state.value}. Resubmitted it as {new_job_id}.",
+                extra=job_manager.logging_context(),
+            )
+
+            # Without a new ID, keep the old one: a gene with no job ID is skipped, not retried.
+            if new_job_id:
+                resubmitted_jobs[target_gene_id] = {"job_id": new_job_id, "accession": accession}
+
+            pending_jobs.append(target_gene_id)
+            unsuccessful_jobs[target_gene_id] = job_state
             continue
 
         # Extract mapped UniProt IDs from results
@@ -324,6 +369,10 @@ async def poll_uniprot_mapping_jobs_for_score_set(
             f"Polled UniProt mapping job for target gene {target_gene.name}.",
         )
 
+    if resubmitted_jobs:
+        # Reassign the whole value: the column does not track changes nested inside it.
+        job.job_params = {**(job.job_params or {}), "mapping_jobs": {**mapping_jobs, **resubmitted_jobs}}
+
     # If any polling jobs are still pending, signal for retry via a retryable failure category.
     # The decorator will evaluate should_retry() and re-enqueue if retries remain. This is a little hacky,
     # but it allows us to avoid raising exceptions for expected cases where UniProt results aren't ready yet.
@@ -335,7 +384,7 @@ async def poll_uniprot_mapping_jobs_for_score_set(
         )
         job_manager.db.flush()
         return JobExecutionOutcome.failed(
-            reason=f"UniProt results not ready for {len(pending_jobs)} target gene(s). Will retry.",
+            reason=_pending_reason(pending_jobs, unsuccessful_jobs),
             data={"pending_target_genes": pending_jobs},
             failure_category=FailureCategory.SERVICE_UNAVAILABLE,
         )

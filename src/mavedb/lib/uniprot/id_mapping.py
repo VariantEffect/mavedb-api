@@ -1,5 +1,6 @@
 import logging
 import time
+from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from requests.adapters import HTTPAdapter, Retry
@@ -15,6 +16,28 @@ from mavedb.lib.types import uniprot
 from mavedb.lib.uniprot.constants import SWISS_PROT_ENTRY_TYPE, UNIPROT_ID_MAPPING_API_URL
 
 logger = logging.getLogger(__name__)
+
+PENDING_JOB_STATUSES = ("NEW", "RUNNING")
+
+
+class IdMappingJobState(str, Enum):
+    """Where a UniProt ID mapping job stands, and so what its caller should do next."""
+
+    FINISHED = "finished"
+    """The results can be fetched. They may still say that UniProt has no match for an ID."""
+
+    PENDING = "pending"
+    """UniProt is still working on the job."""
+
+    FAILED = "failed"
+    """The job errored or was purged. Submitting the same request again reruns it, under the same job ID."""
+
+    EMPTY = "empty"
+    """The job finished but accounts for none of its IDs, neither as mapped nor as failed.
+
+    This is a fault at UniProt, not a genuine no-match, which lists the ID under ``failedIds``. UniProt keeps
+    answering the same request with the same empty job, so only a different request maps the IDs.
+    """
 
 
 class UniProtIDMappingAPI:
@@ -75,19 +98,21 @@ class UniProtIDMappingAPI:
         logger.debug(msg="Submitted new Uniprot ID mapping job.", extra=logging_context())
         return resp.json()["jobId"]
 
-    def check_id_mapping_results_ready(self, job_id: str) -> bool:
+    def check_id_mapping_results_ready(self, job_id: str) -> IdMappingJobState:
         """
-        Checks if the ID mapping job with the given job_id has finished processing.
+        Checks the state of the ID mapping job with the given job_id, waiting for it while it is pending.
 
-        This method polls the UniProt API for the status of the specified job, waiting up to a maximum number of tries.
-        If the job status becomes "FINISHED" within the allowed polling attempts, the method returns True.
-        Otherwise, it waits for a specified interval between each poll and returns False if the job does not finish in time.
+        This method polls the UniProt API for the status of the specified job, waiting a set interval between polls
+        and giving up after a maximum number of tries.
 
         Args:
             job_id (str): The identifier of the ID mapping job to check.
 
         Returns:
-            bool: True if the job status is "FINISHED" within the polling attempts, False otherwise.
+            IdMappingJobState: The job's state. PENDING means it was still running at the last try.
+
+        Raises:
+            requests.HTTPError: If UniProt returns an error that does not describe the job's own state.
         """
         save_to_logging_context({"polling_interval": self.polling_interval, "max_polling_attempts": self.polling_tries})
         # A job polls one mapping per target gene; the one being polled is what a failure needs.
@@ -98,31 +123,54 @@ class UniProtIDMappingAPI:
             save_to_logging_context({"polling_attempt": attempt + 1}, overwrite=True)
             logger.debug(msg="Polling status for Uniprot mapping job.", extra=logging_context())
 
-            resp = self.session.get(f"{self.API_URL}/idmapping/status/{job_id}")
-            resp.raise_for_status()
-            status_response = resp.json()
+            state = self._get_job_state(job_id)
+            if state is not IdMappingJobState.PENDING:
+                logger.info(msg=f"UniProt ID mapping job {job_id} is {state.value}.", extra=logging_context())
+                return state
 
-            if "jobStatus" in status_response:
-                save_to_logging_context({"uniprot_job_status": status_response["jobStatus"]}, overwrite=True)
-
-                if status_response["jobStatus"] == "FINISHED":
-                    logger.info(msg=f"UniProt ID mapping job {job_id} finished successfully.", extra=logging_context())
-                    return True
-                else:
-                    logger.info(
-                        msg="UniProt ID mapping job has not finished successfully. Retrying after polling interval.",
-                        extra=logging_context(),
-                    )
-                    time.sleep(self.polling_interval)
-
-            # If the response already contains results or failed IDs, we can consider it as finished.
-            else:
-                return bool(status_response.get("results") or status_response.get("failedIds"))
+            logger.info(
+                msg="UniProt ID mapping job has not finished. Retrying after polling interval.",
+                extra=logging_context(),
+            )
+            time.sleep(self.polling_interval)
 
         logger.warning(
             msg="UniProt ID mapping job did not finish within the allowed attempts.", extra=logging_context()
         )
-        return False
+        return IdMappingJobState.PENDING
+
+    def _get_job_state(self, job_id: str) -> IdMappingJobState:
+        resp = self.session.get(f"{self.API_URL}/idmapping/status/{job_id}")
+        # UniProt purges failed jobs after a while.
+        if resp.status_code == 404:
+            save_to_logging_context({"uniprot_job_status": "NOT_FOUND"}, overwrite=True)
+            return IdMappingJobState.FAILED
+
+        try:
+            status_response = resp.json()
+        except ValueError:
+            resp.raise_for_status()
+            raise
+
+        # UniProt reports a failed job as a 400 whose body holds the job's status, so read the body before raising.
+        if "jobStatus" in status_response:
+            job_status = status_response["jobStatus"]
+            save_to_logging_context({"uniprot_job_status": job_status}, overwrite=True)
+
+            if job_status == "FINISHED":
+                return IdMappingJobState.FINISHED
+            if job_status in PENDING_JOB_STATUSES:
+                return IdMappingJobState.PENDING
+            return IdMappingJobState.FAILED
+
+        resp.raise_for_status()
+
+        # A finished job's status redirects to its results, which carry no jobStatus.
+        if status_response.get("results") or status_response.get("failedIds"):
+            return IdMappingJobState.FINISHED
+
+        save_to_logging_context({"uniprot_job_status": "EMPTY"}, overwrite=True)
+        return IdMappingJobState.EMPTY
 
     def get_id_mapping_results(self, job_id: str) -> Dict[str, Any]:
         """

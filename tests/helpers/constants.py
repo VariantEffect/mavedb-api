@@ -2131,6 +2131,24 @@ TEST_UNIPROT_ID_MAPPING_COMBINED_RESPONSE = {
 TEST_UNIPROT_ID_FAILED_ID_MAPPING_RESPONSE = {"failedIds": [VALID_NT_ACCESSION]}
 
 
+# A fault at UniProt: the job finished without accounting for its ID in either `results` or `failedIds`.
+TEST_UNIPROT_EMPTY_RESULTS_RESPONSE = {"results": [], "obsoleteCount": 0}
+
+
+# Served with a 400.
+TEST_UNIPROT_ERRORED_JOB_STATUS_RESPONSE = {
+    "jobStatus": "ERROR",
+    "errors": [{"code": 50, "message": "503 Service Unavailable"}],
+}
+
+
+# Served with a 404, once UniProt has purged the job.
+TEST_UNIPROT_JOB_NOT_FOUND_RESPONSE = {
+    "url": f"http://rest.uniprot.org/idmapping/status/{TEST_UNIPROT_JOB_ID}",
+    "messages": ["Resource not found"],
+}
+
+
 TEST_UNIPROT_FINISHED_JOB_STATUS_RESPONSE = {
     "jobStatus": "FINISHED",
     "warnings": [{"code": 0, "message": "string"}],
