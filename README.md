@@ -80,9 +80,10 @@ To stop the application when it is running as a daemon, run
 docker-compose -f docker-compose-local.yml down
 ```
 
-`docker-compose-local.yml` configures five containers: one for the API server, one for the PostgreSQL 15 database, two worker
+`docker-compose-local.yml` configures six containers: one for the API server, one for the PostgreSQL 15 database, three worker
 nodes and one for the Redis cache which acts as the job queue for the workers. The fast worker runs only pipeline starts and
-variant creation, on its own queue, so new score sets get variants while mapping jobs occupy the main worker. The worker node stores data in a Docker
+variant creation, on its own queue, so new score sets get variants while long jobs occupy the main worker. The mapping worker runs only
+variant mapping, one job at a time, also on its own queue. The worker node stores data in a Docker
 volume named `mavedb-redis` and the database stores data in a Docker volume named `mavedb-data-15`. Both these volumes will persist
 after running `docker-compose down`.
 
