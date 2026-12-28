@@ -13,14 +13,15 @@
  *
  * A PR's issues are the ones linked from its Development sidebar plus those named on a "Closes #N" line in its
  * description. GitHub turns that line into a link only on PRs into the default branch; on a PR into a release branch it
- * is a plain mention, so this script reads the description itself.
+ * is a plain mention, so this script reads the description and makes the link itself. Editing an issue out of the
+ * description unlinks it, so a mistyped number doesn't stay linked and get closed by the release.
  *
  * Issues only move forward, so the release PR linking an issue that is already Pending release leaves it there. Issues
  * that aren't on the board are skipped, not added: adding one fires the board's "Item added to project" workflow, which
  * would race this script's status change.
  *
  * Called from .github/workflows/issue-status.yml through actions/github-script, with a GitHub App token that can write
- * to the org's projects.
+ * to the org's projects and link issues to PRs.
  */
 
 const PROJECT_OWNER = 'VariantEffect';
@@ -112,19 +113,49 @@ async function fetchIssues(github, refs) {
     .filter((issue) => issue?.id && issue.state === 'OPEN');
 }
 
-async function linkedIssues(github, owner, repo, pr) {
+// A failure fails the run without stopping it, so the board still updates and the PR shows a red check.
+async function changeLinks(github, core, mutation, pr, issues) {
+  for (const issue of issues) {
+    const label = `${issue.repository.nameWithOwner}#${issue.number}`;
+    try {
+      await github.graphql(
+        `mutation($issue: ID!, $pr: ID!) {
+          ${mutation}(input: { issueId: $issue, pullRequestIds: [$pr] }) { clientMutationId }
+        }`,
+        { issue: issue.id, pr: pr.node_id },
+      );
+      core.info(`${mutation}: ${label} on #${pr.number}.`);
+    } catch (error) {
+      core.setFailed(`${mutation} failed for ${label} on #${pr.number}: ${error.message}`);
+    }
+  }
+}
+
+async function unlinkDroppedIssues(github, core, owner, repo, pr, previousBody) {
+  const key = (r) => `${r.owner}/${r.repo}#${r.number}`.toLowerCase();
+  const kept = new Set(closingRefs(pr.body, owner, repo).map(key));
+  const dropped = closingRefs(previousBody, owner, repo).filter((r) => !kept.has(key(r)));
+  await changeLinks(github, core, 'removeCloseIssueReferences', pr, await fetchIssues(github, dropped));
+}
+
+// Returns the PR's open issues, first linking any that only its description names.
+async function linkedIssues(github, core, owner, repo, pr) {
   const { repository } = await github.graphql(
     `query($owner: String!, $repo: String!, $number: Int!) {
       repository(owner: $owner, name: $repo) {
         pullRequest(number: $number) {
-          closingIssuesReferences(first: 50) { nodes { number repository { nameWithOwner } } }
+          closingIssuesReferences(first: 50) { nodes { id number repository { nameWithOwner } } }
         }
       }
     }`,
     { owner, repo, number: pr.number },
   );
   const links = repository.pullRequest.closingIssuesReferences;
-  return fetchIssues(github, [...linkRefs(links), ...closingRefs(pr.body, owner, repo)]);
+  const issues = await fetchIssues(github, [...linkRefs(links), ...closingRefs(pr.body, owner, repo)]);
+  const linked = new Set(links.nodes.map((i) => i.id));
+  const unlinked = issues.filter((i) => !linked.has(i.id));
+  await changeLinks(github, core, 'addCloseIssueReferences', pr, unlinked);
+  return issues;
 }
 
 async function moveIssue(github, core, project, issue, target) {
@@ -152,13 +183,13 @@ async function moveIssue(github, core, project, issue, target) {
 
 async function markInReview(github, core, project, owner, repo, pr) {
   const target = pr.draft ? 'In progress' : 'In review';
-  for (const issue of await linkedIssues(github, owner, repo, pr)) {
+  for (const issue of await linkedIssues(github, core, owner, repo, pr)) {
     await moveIssue(github, core, project, issue, target);
   }
 }
 
 // An issue split across several PRs, possibly in different repos, waits for the last of them. Release PRs link every
-// issue in the release, so they don't count. Only sidebar links are visible here, not "Closes" lines in other PRs.
+// issue in the release, so they don't count.
 // includeClosedPrs: false drops only PRs closed without merging; a PR merged into a release branch stays linked because
 // GitHub never closes its issues, so the state check is what tells merged PRs apart.
 function stillOpenElsewhere(core, issue) {
@@ -174,7 +205,7 @@ function stillOpenElsewhere(core, issue) {
 
 async function markPendingRelease(github, core, project, owner, repo, pr) {
   // The merged PR still links its issues, but stillOpenElsewhere skips it because it's no longer OPEN.
-  for (const issue of await linkedIssues(github, owner, repo, pr)) {
+  for (const issue of await linkedIssues(github, core, owner, repo, pr)) {
     if (!stillOpenElsewhere(core, issue)) await moveIssue(github, core, project, issue, 'Pending release');
   }
 }
@@ -281,6 +312,8 @@ module.exports = async ({ github, context, core }) => {
 
   // Hotfixes merged straight into the default branch close their issues natively.
   if (pr.base.ref !== context.payload.repository.default_branch) {
+    const previousBody = context.payload.changes?.body?.from;
+    if (previousBody) await unlinkDroppedIssues(github, core, owner, repo, pr, previousBody);
     await markInReview(github, core, project, owner, repo, pr);
   }
 };
