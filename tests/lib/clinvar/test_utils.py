@@ -1,6 +1,7 @@
 import csv
 import gzip
 import io
+import pickle
 from datetime import datetime
 
 import pytest
@@ -102,6 +103,24 @@ class MockResponse:
     def iter_content(self, chunk_size=1 << 20):
         for i in range(0, len(self.content), chunk_size):
             yield self.content[i : i + chunk_size]
+
+
+def _files_except_locks(directory):
+    return {path.name for path in directory.iterdir() if path.suffix != ".lock"}
+
+
+@pytest.fixture
+def clinvar_downloads(monkeypatch, tmp_path):
+    """Cache in ``tmp_path`` and serve every download from ``MOCK_TSV_CONTENT``. Returns the URLs downloaded."""
+    urls = []
+
+    def mock_get(url, **kwargs):
+        urls.append(url)
+        return MockResponse(MOCK_TSV_CONTENT)
+
+    monkeypatch.setattr("mavedb.lib.clinvar.utils.CLINVAR_CACHE_DIR", tmp_path)
+    monkeypatch.setattr("mavedb.lib.clinvar.utils._ncbi_session", lambda: _mock_session(mock_get))
+    return urls
 
 
 @pytest.mark.unit
@@ -210,6 +229,74 @@ class TestFetchClinvarVariantData:
         result2 = await fetch_clinvar_variant_data(5, 2020)
         assert call_count["count"] == 1  # No new network call
         assert result1 == result2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kept_fraction", [0, 0.5], ids=["empty", "half_written"])
+    async def test_fetch_clinvar_variant_data_truncated_cache_is_refetched_and_replaced(
+        self, tmp_path, clinvar_downloads, kept_fraction
+    ):
+        intact = await fetch_clinvar_variant_data(1, 2024)
+        (cache_file,) = tmp_path.glob("*.pkl")
+        contents = cache_file.read_bytes()
+        cache_file.write_bytes(contents[: int(len(contents) * kept_fraction)])
+
+        assert await fetch_clinvar_variant_data(1, 2024) == intact
+        assert len(clinvar_downloads) == 2
+        assert cache_file.read_bytes() == contents
+
+        assert await fetch_clinvar_variant_data(1, 2024) == intact
+        assert len(clinvar_downloads) == 2
+
+    @pytest.mark.asyncio
+    async def test_fetch_clinvar_variant_data_out_of_memory_loading_cache_raises(self, monkeypatch, clinvar_downloads):
+        await fetch_clinvar_variant_data(1, 2024)
+
+        def out_of_memory(file):
+            raise MemoryError
+
+        monkeypatch.setattr(pickle, "load", out_of_memory)
+        with pytest.raises(MemoryError):
+            await fetch_clinvar_variant_data(1, 2024)
+
+        assert len(clinvar_downloads) == 1
+
+    @pytest.mark.asyncio
+    async def test_fetch_clinvar_variant_data_failed_cache_write_leaves_no_file(
+        self, monkeypatch, tmp_path, clinvar_downloads
+    ):
+        def disk_full(data, file, protocol=None):
+            file.write(b"partial")
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(pickle, "dump", disk_full)
+        with pytest.raises(OSError, match="No space left on device"):
+            await fetch_clinvar_variant_data(1, 2024)
+
+        assert _files_except_locks(tmp_path) == set()
+
+    @pytest.mark.asyncio
+    async def test_fetch_clinvar_variant_data_killed_mid_write_leaves_only_a_file_the_next_write_reuses(
+        self, monkeypatch, tmp_path, clinvar_downloads
+    ):
+        files_mid_write = set()
+        dump = pickle.dump
+
+        def record_files_then_dump(data, file, protocol=None):
+            files_mid_write.update(_files_except_locks(tmp_path))
+            dump(data, file, protocol=protocol)
+
+        monkeypatch.setattr(pickle, "dump", record_files_then_dump)
+        await fetch_clinvar_variant_data(1, 2024)
+        (cache_file,) = tmp_path.glob("*.pkl")
+        assert files_mid_write and cache_file.name not in files_mid_write
+
+        # Recreate the directory a kill during that write would have left.
+        cache_file.unlink()
+        for name in files_mid_write:
+            (tmp_path / name).write_bytes(b"partial")
+        await fetch_clinvar_variant_data(1, 2024)
+
+        assert _files_except_locks(tmp_path) == {cache_file.name}
 
     @pytest.mark.asyncio
     async def test_only_keeps_configured_fields(self, monkeypatch, tmp_path):
