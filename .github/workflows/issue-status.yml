@@ -24,8 +24,8 @@ jobs:
         with:
           sparse-checkout: .github/scripts
 
-      # The default GITHUB_TOKEN can't write to org projects. The app needs org Projects read/write and repo Issues
-      # read and Pull requests read/write, installed on mavedb-api, mavedb-ui and dcd_mapping2.
+      # The default GITHUB_TOKEN can't write to org projects. The app needs org Projects, repo Issues and repo
+      # Pull requests, all read/write, installed on mavedb-api, mavedb-ui and dcd_mapping2.
       - uses: actions/create-github-app-token@v2
         id: app-token
         with:
