@@ -15,6 +15,7 @@ import sqlalchemy.exc
 from arq.constants import default_queue_name
 
 from mavedb.db.errors import MissingGrant, RowSecurityViolation
+from mavedb.lib.exceptions import CdotServiceError
 from mavedb.lib.http import RETRYABLE_STATUSES
 from mavedb.lib.types.workflow import JobExecutionOutcome
 from mavedb.models.enums.job_pipeline import DependencyType, FailureCategory, JobStatus
@@ -35,6 +36,7 @@ EXCEPTION_TO_FAILURE_CATEGORY: dict[type[Exception], FailureCategory] = {
     # and a retry won't fix either.
     RowSecurityViolation: FailureCategory.CONFIGURATION_ERROR,
     MissingGrant: FailureCategory.CONFIGURATION_ERROR,
+    CdotServiceError: FailureCategory.SERVICE_UNAVAILABLE,
     # requests — all inherit from OSError, so these must come first to get precise categories.
     requests.exceptions.Timeout: FailureCategory.TIMEOUT,
     requests.exceptions.ConnectionError: FailureCategory.NETWORK_ERROR,

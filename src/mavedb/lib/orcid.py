@@ -13,12 +13,15 @@ ORCID_CLIENT_ID = os.getenv("ORCID_CLIENT_ID")
 ORCID_CLIENT_SECRET = os.getenv("ORCID_CLIENT_SECRET")
 ORCID_JWT_SIGNING_PUBLIC_KEY = os.getenv("ORCID_JWT_SIGNING_PUBLIC_KEY")
 
+ORCID_TIMEOUT = 10
+"""Seconds to wait for each ORCID request. Looking up a user makes two."""
+
 
 def fetch_orcid_user(orcid_id: str) -> Optional[OrcidUser]:
     """
     Given an ORCID ID, fetch the ORCID user's name.
     """
-    api = orcid.PublicAPI(ORCID_CLIENT_ID, ORCID_CLIENT_SECRET)
+    api = orcid.PublicAPI(ORCID_CLIENT_ID, ORCID_CLIENT_SECRET, timeout=ORCID_TIMEOUT)
     search_token = api.get_search_token_from_orcid()
     logger.debug(msg="Attempting to fetch user from ORCID.", extra=logging_context())
     try:
@@ -51,11 +54,11 @@ def fetch_orcid_user_email(orcid_id: str) -> Optional[str]:
     address.
     """
 
-    api = orcid.PublicAPI(ORCID_CLIENT_ID, ORCID_CLIENT_SECRET)
-    search_token = api.get_search_token_from_orcid()
+    api = orcid.PublicAPI(ORCID_CLIENT_ID, ORCID_CLIENT_SECRET, timeout=ORCID_TIMEOUT)
     email: Optional[str] = None
     logger.debug(msg="Attempting to fetch user email from ORCID.", extra=logging_context())
     try:
+        search_token = api.get_search_token_from_orcid()
         record = api.read_record_public(orcid_id, "record", search_token)
         try:
             email = record["person"]["emails"]["email"][0]["email"]

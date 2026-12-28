@@ -250,6 +250,18 @@ class EmptyTaxonomySearchError(ValueError):
     pass
 
 
+class CdotServiceError(Exception):
+    """Raised when cdot-rest cannot answer a transcript or gene lookup."""
+
+    pass
+
+
+class UTAServiceError(Exception):
+    """Raised when the UTA transcript database cannot provide its gene names."""
+
+    pass
+
+
 class PublicationServiceError(Exception):
     """Raised when a publication database (PubMed, bioRxiv, medRxiv or Crossref) fails to answer a lookup."""
 

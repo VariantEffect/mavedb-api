@@ -34,6 +34,7 @@ from mavedb.lib.exception_handlers import (
 )
 from mavedb.lib.exceptions import (
     AmbiguousIdentifierError,
+    CdotServiceError,
     HGNCGeneNotFoundError,
     HGNCServiceError,
     MixedTargetError,
@@ -41,6 +42,7 @@ from mavedb.lib.exceptions import (
     NonexistentIdentifierError,
     PublicationServiceError,
     PublicationServiceTimeoutError,
+    UTAServiceError,
 )
 from mavedb.lib.permissions.exceptions import PermissionException
 from mavedb.server_main import app
@@ -64,6 +66,8 @@ EXAMPLES: dict[type[Exception], Callable[[], Exception]] = {
     MondoServiceError: lambda: MondoServiceError("mondo down"),
     PublicationServiceError: lambda: PublicationServiceError("pubmed down"),
     PublicationServiceTimeoutError: lambda: PublicationServiceTimeoutError("pubmed slow"),
+    CdotServiceError: lambda: CdotServiceError("cdot down"),
+    UTAServiceError: lambda: UTAServiceError("uta down"),
     RowSecurityViolation: lambda: RowSecurityViolation("INSERT", {}, Exception("policy")),
     MissingGrant: lambda: MissingGrant("SELECT", {}, Exception("grant")),
     StaleDataError: lambda: StaleDataError("matched 0 rows"),
