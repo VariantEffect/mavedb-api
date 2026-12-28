@@ -246,7 +246,7 @@ When a job fails:
 
 | Failure | Category | Retried |
 |---|---|---|
-| HTTP 408, 429 or 5xx | `SERVICE_UNAVAILABLE` | Yes |
+| HTTP 408, 429 or 5xx, or any failed cdot-rest lookup | `SERVICE_UNAVAILABLE` | Yes |
 | Any other HTTP 4xx | `DEPENDENCY_FAILURE` | No |
 | Request timeout | `TIMEOUT` | Yes |
 | Refused or dropped connection, or an `HTTPError` with no response | `NETWORK_ERROR` | Yes |
