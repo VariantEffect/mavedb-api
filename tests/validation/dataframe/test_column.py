@@ -2,6 +2,7 @@ from unittest import TestCase
 from unittest.mock import Mock
 
 import pandas as pd
+import pytest
 
 from mavedb.lib.validation.constants.general import (
     hgvs_nt_column,
@@ -13,6 +14,7 @@ from mavedb.lib.validation.dataframe.column import (
     construct_target_sequence_mappings,
     generate_variant_prefixes,
     infer_column_type,
+    split_qualified_variants,
     validate_data_column,
     validate_hgvs_column_properties,
     validate_variant_column,
@@ -64,6 +66,41 @@ class TestInferColumnType(TestCase):
         self.assertEqual(infer_column_type(test_data), "empty")
 
 
+@pytest.mark.parametrize(
+    "variant_string,targets,expected",
+    [
+        ("test1:g.1A>G", ["test1", "test2"], ["test1:g.1A>G"]),
+        ("test1:g.1A>G test2:g.5T>C", ["test1", "test2"], ["test1:g.1A>G", "test2:g.5T>C"]),
+        ("Target One:g.1A>G", ["Target One", "Target Two"], ["Target One:g.1A>G"]),
+        (
+            "Target One:g.1A>G Target Two:g.5T>C",
+            ["Target One", "Target Two"],
+            ["Target One:g.1A>G", "Target Two:g.5T>C"],
+        ),
+        ("TEM-15 β-lactamase:g.1A>G", ["TEM-15 β-lactamase"], ["TEM-15 β-lactamase:g.1A>G"]),
+        ("test1:g.1A>G test1 extra:g.5T>C", ["test1", "test1 extra"], ["test1:g.1A>G", "test1 extra:g.5T>C"]),
+        ("test1 extra:g.1A>G", ["test1", "test1 extra"], ["test1 extra:g.1A>G"]),
+        ("g.1A>G", ["test1", "test2"], ["g.1A>G"]),
+        ("test1:g.1A>G unknown:g.5T>C", ["test1", "test2"], ["test1:g.1A>G", "unknown:g.5T>C"]),
+        ("", ["test1", "test2"], []),
+    ],
+    ids=[
+        "single_target_without_space",
+        "two_targets_without_space",
+        "single_target_with_space",
+        "two_targets_with_space",
+        "non_ascii_label_with_space",
+        "label_prefixing_another_label",
+        "longer_of_two_overlapping_labels",
+        "unqualified_variant",
+        "unknown_target",
+        "empty_string",
+    ],
+)
+def test_split_qualified_variants_returns_one_entry_per_target(variant_string, targets, expected):
+    assert split_qualified_variants(variant_string, targets) == expected
+
+
 class TestValidateVariantFormatting(TestCase):
     def setUp(self) -> None:
         super().setUp()
@@ -78,6 +115,11 @@ class TestValidateVariantFormatting(TestCase):
         self.invalid_multi = pd.Series(["test3:g.1A>G", "test3:g.1A>T"], name=hgvs_nt_column)
         self.inconsistent_multi = pd.Series(["test1:g.1A>G", "test2:c.1A>T"], name=hgvs_nt_column)
         self.valid_targets = ["test1", "test2"]
+
+        self.valid_multi_spaced = pd.Series(["Target One:g.1A>G", "Target Two:g.1A>T"], name=hgvs_nt_column)
+        self.valid_multi_spaced_same_row = pd.Series(["Target One:g.1A>G Target Two:g.1A>T"], name=hgvs_nt_column)
+        self.invalid_multi_spaced = pd.Series(["Target Three:g.1A>G"], name=hgvs_nt_column)
+        self.spaced_targets = ["Target One", "Target Two"]
 
     def test_single_target_valid_variants(self):
         validate_variant_formatting(self.valid, self.valid_prefixes, self.valid_target, False)
@@ -108,6 +150,16 @@ class TestValidateVariantFormatting(TestCase):
     def test_multi_target_invalid_accessions(self):
         with self.assertRaises(ValidationError):
             validate_variant_formatting(self.invalid_multi, self.valid_prefixes, self.valid_targets, True)
+
+    def test_multi_target_labels_containing_spaces_are_valid(self):
+        validate_variant_formatting(self.valid_multi_spaced, self.valid_prefixes, self.spaced_targets, True)
+
+    def test_multi_target_labels_containing_spaces_on_one_row_are_valid(self):
+        validate_variant_formatting(self.valid_multi_spaced_same_row, self.valid_prefixes, self.spaced_targets, True)
+
+    def test_multi_target_unknown_label_containing_spaces_is_invalid(self):
+        with self.assertRaises(ValidationError):
+            validate_variant_formatting(self.invalid_multi_spaced, self.valid_prefixes, self.spaced_targets, True)
 
 
 class TestValidateVariantColumn(DfTestCase):
