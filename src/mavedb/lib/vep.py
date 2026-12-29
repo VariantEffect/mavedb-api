@@ -18,7 +18,6 @@ from datetime import date
 from enum import Enum
 from typing import Mapping, Optional, Sequence
 
-import requests
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from variant_annotation.lib.clients.ensembl import EnsemblRestClient
@@ -33,6 +32,7 @@ from variant_annotation.lib.vep import (
 )
 from variant_annotation.lib.vep import resolve_consequences as resolve_consequences_kernel
 
+from mavedb.lib.http import TimeoutSession
 from mavedb.lib.logging.context import logging_context, save_to_logging_context
 from mavedb.models.enums.vep import VepConsequenceSource
 from mavedb.models.vep_allele_consequence import VepAlleleConsequence
@@ -75,7 +75,7 @@ async def get_ensembl_release() -> str:
     that cannot determine it must abort rather than mis-version its writes.
     """
     loop = asyncio.get_running_loop()
-    with requests.Session() as session:
+    with TimeoutSession() as session:
         client = EnsemblRestClient(api_url=ENSEMBL_API_URL, session=session)
         return await loop.run_in_executor(None, client.software_release)
 
@@ -116,7 +116,7 @@ async def resolve_consequences(
         return {}
 
     loop = asyncio.get_running_loop()
-    with requests.Session() as session:
+    with TimeoutSession() as session:
         client = EnsemblRestClient(api_url=ENSEMBL_API_URL, session=session)
         resolutions = await loop.run_in_executor(
             None,

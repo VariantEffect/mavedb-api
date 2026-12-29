@@ -6,20 +6,25 @@ This enrichment helps researchers understand the clinical significance and
 rarity of variants in their datasets.
 """
 
+import asyncio
+import functools
 import logging
 from collections import Counter
+from typing import Any, Sequence
 
-from sqlalchemy import select
+from sqlalchemy import Row, select
 
 from mavedb.db import athena
 from mavedb.lib.annotation_status_manager import AnnotationStatusManager
 from mavedb.lib.clingen.alleles import get_alleles_for_score_set, group_alleles_for_annotation
 from mavedb.lib.gnomad import (
+    GNOMAD_ATHENA_QUERY_TIMEOUT_SECONDS,
     GNOMAD_DATA_VERSION,
     GnomadLinkVerdict,
     gnomad_variant_data_for_caids,
     link_gnomad_variants_to_alleles,
 )
+from mavedb.lib.logging.context import run_in_executor_with_logging_context
 from mavedb.lib.types.workflow import JobExecutionOutcome
 from mavedb.models.enums.annotation_type import AnnotationType
 from mavedb.models.enums.disposition import Disposition
@@ -33,6 +38,11 @@ from mavedb.worker.lib.decorators.pipeline_management import with_pipeline_manag
 from mavedb.worker.lib.managers.job_manager import JobManager
 
 logger = logging.getLogger(__name__)
+
+
+def _fetch_gnomad_variant_data(caids: Sequence[str]) -> Sequence[Row[Any]]:
+    with athena.engine.connect() as athena_session:
+        return gnomad_variant_data_for_caids(athena_session, caids)
 
 
 def _annotate_gnomad(
@@ -193,9 +203,20 @@ async def link_gnomad_variants(ctx: dict, job_id: int, job_manager: JobManager) 
 
     verdicts: dict[int, GnomadLinkVerdict] = {}
     if variant_caids:
-        with athena.engine.connect() as athena_session:
-            logger.debug("Fetching gnomAD variants from Athena.")
-            gnomad_variant_data = gnomad_variant_data_for_caids(athena_session, variant_caids)
+        logger.debug("Fetching gnomAD variants from Athena.")
+        # The Athena client blocks while it polls for the result, so the query runs off the event loop.
+        try:
+            gnomad_variant_data = await asyncio.wait_for(
+                run_in_executor_with_logging_context(
+                    None, functools.partial(_fetch_gnomad_variant_data, variant_caids)
+                ),
+                timeout=GNOMAD_ATHENA_QUERY_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError as e:
+            raise TimeoutError(
+                f"Athena did not return gnomAD variants for {len(variant_caids)} CAIDs within "
+                f"{GNOMAD_ATHENA_QUERY_TIMEOUT_SECONDS:g}s."
+            ) from e
 
         num_gnomad_variants_with_caid_match = len(gnomad_variant_data)
         job_manager.save_to_context({"num_gnomad_variants_with_caid_match": num_gnomad_variants_with_caid_match})

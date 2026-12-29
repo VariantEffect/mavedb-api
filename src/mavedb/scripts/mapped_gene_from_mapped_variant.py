@@ -7,6 +7,7 @@ import requests
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from mavedb.lib.clingen.constants import CLINGEN_LOOKUP_TIMEOUT
 from mavedb.models.mapped_variant import MappedVariant
 from mavedb.models.score_set import ScoreSet
 from mavedb.models.target_gene import TargetGene
@@ -20,7 +21,7 @@ CLINGEN_API_URL = "https://reg.test.genome.network/allele"
 
 
 def get_gene_symbol_from_clingen(hgvs_string: str) -> Optional[str]:
-    response = requests.get(f"{CLINGEN_API_URL}?hgvs={hgvs_string}")
+    response = requests.get(f"{CLINGEN_API_URL}?hgvs={hgvs_string}", timeout=CLINGEN_LOOKUP_TIMEOUT)
     if response.status_code != 200:
         logger.error(f"Failed to query ClinGen API for {hgvs_string}: {response.status_code}")
         return None

@@ -4,11 +4,12 @@ import gzip
 import hashlib
 import io
 import logging
+import os
 import pickle
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
 from urllib.parse import quote
 
 import requests
@@ -18,12 +19,14 @@ from requests.adapters import HTTPAdapter
 from mavedb.lib.clinvar.constants import (
     CLINVAR_CACHE_DIR,
     CLINVAR_FIELDS_TO_KEEP,
+    CLINVAR_LOCK_TIMEOUT_SECONDS,
     CLINVAR_VARIATION_URL,
     NCBI_HTTP_TIMEOUT,
     NCBI_REQUEST_HEADERS,
     NCBI_RETRY_STRATEGY,
     TSV_VARIANT_ARCHIVE_BASE_URL,
 )
+from mavedb.lib.http import TimeoutSession
 
 _FIELDS_HASH = hashlib.sha256("|".join(CLINVAR_FIELDS_TO_KEEP).encode()).hexdigest()[:8]
 """Short hash of the kept fields, embedded in the cache filename so that adding/removing fields automatically invalidates stale caches. This ensures that if we change which fields we keep from the ClinVar TSV, we won't accidentally use old cached data that doesn't have the new fields."""
@@ -36,8 +39,8 @@ def clinvar_variation_url(variation_id: str) -> str:
     return f"{CLINVAR_VARIATION_URL}/{quote(variation_id, safe='')}/"
 
 
-def _ncbi_session() -> requests.Session:
-    session = requests.Session()
+def _ncbi_session() -> TimeoutSession:
+    session = TimeoutSession(NCBI_HTTP_TIMEOUT)
     session.headers.update(NCBI_REQUEST_HEADERS)
     adapter = HTTPAdapter(max_retries=NCBI_RETRY_STRATEGY)
     session.mount("https://", adapter)
@@ -105,10 +108,12 @@ async def fetch_clinvar_variant_data(month: int, year: int) -> Dict[str, Dict[st
     cache_file = CLINVAR_CACHE_DIR / f"variant_summary_{year}-{month:02d}.parsed.{_FIELDS_HASH}.pkl"
 
     # Archival ClinVar files are immutable — cache never expires.
+    loop = asyncio.get_running_loop()
     if cache_file.exists():
-        logger.debug(f"Cache hit for parsed ClinVar {year}-{month:02d}")
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, _load_parsed_cache, cache_file)
+        cached = await loop.run_in_executor(None, _load_parsed_cache, cache_file)
+        if cached is not None:
+            logger.debug(f"Cache hit for parsed ClinVar {year}-{month:02d}")
+            return cached
 
     logger.debug(f"Cache miss — fetching and parsing ClinVar {year}-{month:02d}")
 
@@ -118,14 +123,18 @@ async def fetch_clinvar_variant_data(month: int, year: int) -> Dict[str, Dict[st
     url_top_level = f"{TSV_VARIANT_ARCHIVE_BASE_URL}/variant_summary_{year}-{month:02d}.txt.gz"
     url_archive = f"{TSV_VARIANT_ARCHIVE_BASE_URL}/{year}/variant_summary_{year}-{month:02d}.txt.gz"
 
-    loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, _fetch_parse_and_cache, url_top_level, url_archive, cache_file, year, month)
 
 
-def _load_parsed_cache(cache_file: Path) -> Dict[str, Dict[str, str]]:
-    """Load a previously cached parsed dict from a pickle file."""
-    with open(cache_file, "rb") as f:
-        return pickle.load(f)  # noqa: S301 — trusted local cache written by _fetch_parse_and_cache
+def _load_parsed_cache(cache_file: Path) -> Optional[Dict[str, Dict[str, str]]]:
+    """Load a previously cached parsed dict from a pickle file, or return None if the file is corrupt."""
+    try:
+        with open(cache_file, "rb") as f:
+            return pickle.load(f)  # noqa: S301 — trusted local cache written by _fetch_parse_and_cache
+    # Not MemoryError: an intact file can raise it, and parsing the release again needs even more memory.
+    except (pickle.UnpicklingError, EOFError, AttributeError, ImportError, IndexError, ValueError):
+        logger.warning(f"ClinVar cache file {cache_file} is corrupt, treating it as a cache miss.", exc_info=True)
+        return None
 
 
 def _fetch_parse_and_cache(
@@ -148,12 +157,14 @@ def _fetch_parse_and_cache(
     CLINVAR_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     lock_file = CLINVAR_CACHE_DIR / f"variant_summary_{year}-{month:02d}.lock"
 
-    with FileLock(lock_file):
+    with FileLock(lock_file, timeout=CLINVAR_LOCK_TIMEOUT_SECONDS):
         # Re-check cache inside the lock — another worker may have populated it
         # while we were waiting.
         if cache_file.exists():
-            logger.debug(f"Cache hit (post-lock) for parsed ClinVar {year}-{month:02d}")
-            return _load_parsed_cache(cache_file)
+            cached = _load_parsed_cache(cache_file)
+            if cached is not None:
+                logger.debug(f"Cache hit (post-lock) for parsed ClinVar {year}-{month:02d}")
+                return cached
 
         session = _ncbi_session()
         try:
@@ -193,9 +204,16 @@ def _fetch_parse_and_cache(
             csv.field_size_limit(default_csv_field_size_limit)
 
         # Cache the parsed + trimmed dict to disk so subsequent calls skip both
-        # the network fetch and the expensive parse.
-        with open(cache_file, "wb") as f:
-            pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+        # the network fetch and the expensive parse. Renaming a finished file into
+        # place means a worker killed mid-write can't leave a truncated cache. The
+        # lock allows one writer, so a fixed name lets the next write reuse its leftover.
+        tmp_file = CLINVAR_CACHE_DIR / f"variant_summary_{year}-{month:02d}.tmp"
+        try:
+            with open(tmp_file, "wb") as f:
+                pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp_file, cache_file)
+        finally:
+            tmp_file.unlink(missing_ok=True)
 
         logger.info(f"Cached parsed ClinVar {year}-{month:02d} to {cache_file} ({len(data)} alleles)")
 

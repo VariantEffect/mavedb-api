@@ -1,6 +1,7 @@
 # ruff: noqa: E402
 
 import pytest
+import requests
 
 pytest.importorskip("arq")
 
@@ -9,6 +10,7 @@ from unittest.mock import Mock
 from arq.constants import default_queue_name
 from sqlalchemy.exc import DBAPIError
 
+from mavedb.lib.exceptions import CdotServiceError
 from mavedb.lib.types.workflow import JobExecutionOutcome
 from mavedb.models.enums.job_pipeline import DependencyType, FailureCategory, JobStatus
 from mavedb.models.job_run import JobRun
@@ -150,6 +152,9 @@ class TestClassifyException:
         """ConnectionResetError is a subclass of ConnectionError, so isinstance matches."""
         assert classify_exception(ConnectionResetError("reset by peer")) == FailureCategory.NETWORK_ERROR
 
+    def test_classify_exception_cdot_outage_is_retryable(self):
+        assert classify_exception(CdotServiceError("cdot down")) in RETRYABLE_FAILURE_CATEGORIES
+
     def test_value_error_returns_unknown(self):
         assert classify_exception(ValueError("bad value")) == FailureCategory.UNKNOWN
 
@@ -158,6 +163,42 @@ class TestClassifyException:
 
     def test_generic_exception_returns_unknown(self):
         assert classify_exception(Exception("generic")) == FailureCategory.UNKNOWN
+
+    @pytest.mark.parametrize(
+        "status, expected, retryable",
+        [
+            (404, FailureCategory.DEPENDENCY_FAILURE, False),
+            (408, FailureCategory.SERVICE_UNAVAILABLE, True),
+            (429, FailureCategory.SERVICE_UNAVAILABLE, True),
+            (500, FailureCategory.SERVICE_UNAVAILABLE, True),
+            (503, FailureCategory.SERVICE_UNAVAILABLE, True),
+        ],
+        ids=["404", "408", "429", "500", "503"],
+    )
+    def test_classify_exception_http_error_returns_category_for_its_status(self, status, expected, retryable):
+        response = requests.Response()
+        response.status_code = status
+
+        category = classify_exception(requests.exceptions.HTTPError(response=response))
+
+        assert category == expected
+        assert (category in RETRYABLE_FAILURE_CATEGORIES) is retryable
+
+    @pytest.mark.parametrize(
+        "exc, expected",
+        [
+            (requests.exceptions.HTTPError("no response"), FailureCategory.NETWORK_ERROR),
+            (requests.exceptions.ConnectTimeout("slow connect"), FailureCategory.TIMEOUT),
+            (requests.exceptions.ReadTimeout("slow read"), FailureCategory.TIMEOUT),
+            (requests.exceptions.ConnectionError("refused"), FailureCategory.NETWORK_ERROR),
+        ],
+        ids=["http_error_without_response", "connect_timeout", "read_timeout", "connection_error"],
+    )
+    def test_classify_exception_request_without_response_is_retryable(self, exc, expected):
+        category = classify_exception(exc)
+
+        assert category == expected
+        assert category in RETRYABLE_FAILURE_CATEGORIES
 
     @pytest.mark.parametrize(
         "form",

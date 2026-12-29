@@ -67,6 +67,12 @@ services:
     <<: *worker
     command: bash -c "arq mavedb.worker.FastLaneWorkerSettings --watch ./src"
 
+  # Runs only map_variants_for_score_set (the mapping-lane queue), one job at a time, as in production. Nothing
+  # else reads that queue, so without this service mapping jobs stay queued.
+  mapping-worker:
+    <<: *worker
+    command: bash -c "arq mavedb.worker.MappingLaneWorkerSettings --watch ./src"
+
   dcd-mapping:
     build: ../dcd_mapping
     platform: linux/amd64
