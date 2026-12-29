@@ -1,7 +1,20 @@
 from datetime import date
 from typing import TYPE_CHECKING, List, Optional
 
-from sqlalchemy import Boolean, Column, Date, ForeignKey, Integer, String
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Column,
+    Computed,
+    Date,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.event import listens_for
 from sqlalchemy.ext.associationproxy import AssociationProxy, association_proxy
@@ -33,7 +46,7 @@ experiments_contributors_association_table = Table(
     "experiment_contributors",
     Base.metadata,
     Column("experiment_id", ForeignKey("experiments.id"), primary_key=True),
-    Column("contributor_id", ForeignKey("contributors.id"), primary_key=True),
+    Column("contributor_id", ForeignKey("contributors.id"), primary_key=True, index=True),
 )
 
 experiments_legacy_keywords_association_table = Table(
@@ -46,6 +59,36 @@ experiments_legacy_keywords_association_table = Table(
 
 class Experiment(Base):
     __tablename__ = "experiments"
+    __table_args__ = (
+        CheckConstraint("private = (published_date IS NULL)", name="ck_experiments_private_until_published"),
+        # The target of fk_scoresets_public_experiment.
+        UniqueConstraint("id", "private", name="uq_experiments_id_private"),
+        # False once the experiment is public and null while it's private. A foreign key with a null column isn't
+        # checked, so the key below requires a public experiment set only of a public experiment (#893).
+        Column(
+            "experiment_set_must_be_public",
+            Boolean,
+            Computed("CASE WHEN private THEN NULL ELSE false END", persisted=True),
+        ),
+        # Deferred, so publishing can update the experiment and its experiment set in any order within one transaction.
+        ForeignKeyConstraint(
+            ["experiment_set_id", "experiment_set_must_be_public"],
+            ["experiment_sets.id", "experiment_sets.private"],
+            name="fk_experiments_public_experiment_set",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+        # An experiment set holds at most one meta-analysis experiment (generate_experiment_urn gives it -0). The
+        # index holds that across experiments the caller can't see (#879).
+        Index(
+            "ix_experiments_meta_analysis_experiment_set_id",
+            "experiment_set_id",
+            unique=True,
+            postgresql_where=text("is_meta_analysis"),
+        ),
+    )
+    # The generated column exists only for the foreign key, so the ORM never loads or writes it.
+    __mapper_args__ = {"exclude_properties": ["experiment_set_must_be_public"]}
 
     id = Column(Integer, primary_key=True)
 
@@ -58,13 +101,16 @@ class Experiment(Base):
     external_links = Column(JSONB, nullable=False, default={})
 
     private = Column(Boolean, nullable=False, default=True)
+    is_meta_analysis = Column(Boolean, nullable=False, default=False, server_default="false")
     approved = Column(Boolean, nullable=False, default=False)
     published_date = Column(Date, nullable=True)
     processing_state = Column(String, nullable=True)
 
     # TODO(#980): Remove this obsolete column.
     num_score_sets = Column("num_scoresets", Integer, nullable=False, default=0)
-    score_sets: Mapped[List["ScoreSet"]] = relationship(back_populates="experiment", cascade="all, delete-orphan")
+    score_sets: Mapped[List["ScoreSet"]] = relationship(
+        back_populates="experiment", cascade="all, delete-orphan", foreign_keys="ScoreSet.experiment_id"
+    )
 
     # View-only back-references to collections (actual relationship managed on Collection side)
     collections: Mapped[list["Collection"]] = relationship(
@@ -81,7 +127,9 @@ class Experiment(Base):
     )
 
     experiment_set_id = Column(Integer, ForeignKey("experiment_sets.id"), index=True, nullable=True)
-    experiment_set: Mapped[Optional[ExperimentSet]] = relationship(back_populates="experiments")
+    experiment_set: Mapped[Optional[ExperimentSet]] = relationship(
+        back_populates="experiments", foreign_keys=[experiment_set_id]
+    )
 
     created_by_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=True)
     created_by: Mapped[User] = relationship("User", foreign_keys="Experiment.created_by_id")

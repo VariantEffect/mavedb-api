@@ -177,6 +177,16 @@ PIPELINE_DEFINITIONS: dict[str, PipelineDefinition] = {
                 },
                 "dependencies": [],
             },
+            {
+                "key": "mark_alleles_published_for_score_set",
+                "function": "mark_alleles_published_for_score_set",
+                "type": JobType.DATA_MANAGEMENT,
+                "params": {
+                    "correlation_id": None,
+                    "score_set_id": None,
+                },
+                "dependencies": [],
+            },
             # Future publish work: submit the published score set's mapped variants to ClinGen LDH.
             # {
             #     "key": "submit_score_set_mappings_to_ldh",

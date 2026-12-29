@@ -7,10 +7,9 @@ pytest.importorskip("arq")
 
 from unittest.mock import patch
 
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 
 from mavedb.db.errors import DatabaseBusy
-from mavedb.db.timeouts import apply_worker_timeouts
 from mavedb.lib.types.workflow import JobExecutionOutcome
 from mavedb.models.annotation_status import AnnotationStatus
 from mavedb.models.clinical_control import ClinvarControl
@@ -570,7 +569,6 @@ class TestRefreshClinvarControlsUnit:
         with_refresh_clinvar_controls_job,
         sample_refresh_clinvar_controls_job_run,
         setup_sample_alleles_with_caid,
-        monkeypatch,
     ):
         """A control row another process holds locked fails the job instead of freezing the worker."""
         job_run_id = sample_refresh_clinvar_controls_job_run.id
@@ -587,10 +585,16 @@ class TestRefreshClinvarControlsUnit:
         control_id = control.id
         session.commit()
 
-        # Timeouts apply to new connections only, so drop the pooled one.
+        # In production the worker's login sets its lock timeout. The login applies it to new connections only, and so
+        # does this stand-in, so drop the pooled one.
         engine = session.get_bind()
-        monkeypatch.setattr("mavedb.db.timeouts.WORKER_LOCK_TIMEOUT_SECONDS", 1)
-        apply_worker_timeouts(engine)
+
+        @event.listens_for(engine, "connect")
+        def _set_worker_lock_timeout(dbapi_connection, _connection_record):
+            with dbapi_connection.cursor() as cursor:
+                cursor.execute("SET lock_timeout = '1s'")
+            dbapi_connection.commit()
+
         engine.dispose()
 
         with engine.connect() as other_process:

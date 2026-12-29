@@ -20,7 +20,7 @@ from fastapi.responses import StreamingResponse
 from ga4gh.va_spec.acmg_2015 import VariantPathogenicityStatement
 from ga4gh.va_spec.base.core import ExperimentalVariantFunctionalImpactStudyResult, Statement
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import or_, select
+from sqlalchemy import exists, or_, select
 from sqlalchemy.exc import IntegrityError, MultipleResultsFound
 from sqlalchemy.orm import Session
 from starlette.datastructures import FormData
@@ -79,6 +79,7 @@ from mavedb.lib.score_sets import (
     fetch_score_set_search_filter_options,
     find_meta_analyses_for_experiment_sets,
     get_annotatable_variants,
+    is_meta_analysis_experiment_unique_violation,
     is_replaces_id_unique_violation,
     readable_score_set_urns,
     refresh_variant_urns,
@@ -251,6 +252,8 @@ def enqueue_variant_creation(
 class ScoreSetUpdateResult(TypedDict):
     item: ScoreSet
     should_create_variants: bool
+    # Set when the caller removed themselves and can no longer read the score set; the route returns it as is.
+    response: Optional[score_set.ScoreSet]
 
 
 def score_set_update(
@@ -260,6 +263,7 @@ def score_set_update(
     item_update: score_set.ScoreSetUpdateAllOptional,
     exclude_unset: bool = False,
     user_data: UserData,
+    principal: Principal,
     existing_item: Optional[ScoreSet] = None,
 ) -> ScoreSetUpdateResult:
     logger.info(msg="Updating score set.", extra=logging_context())
@@ -335,12 +339,15 @@ def score_set_update(
             ScoreSetPublicationIdentifierAssociation, primary=primary_keys, secondary=secondary_keys
         )
 
+    contributors: Optional[list[Contributor]] = None
     if "contributors" in item_update_dict:
         try:
             contributors = [
-                ContributorCreate(**contributor) for contributor in item_update_dict.get("contributors") or []
+                find_or_create_contributor(db, contributor.orcid_id)
+                for contributor in (
+                    ContributorCreate(**contributor) for contributor in item_update_dict.get("contributors") or []
+                )
             ]
-            item.contributors = [find_or_create_contributor(db, contributor.orcid_id) for contributor in contributors]
         except NonexistentOrcidUserError as e:
             logger.error(msg="Could not find ORCID user with the provided user ID.", extra=logging_context())
             raise HTTPException(status_code=404, detail=str(e))
@@ -456,11 +463,23 @@ def score_set_update(
         logger.debug(msg="Skipped score range and target gene update. Score set is published.", extra=logging_context())
 
     db.add(item)
+    # A contributor can drop themselves from the score set, and once that's written RLS hides the score set and
+    # what it owns from them. Write everything else first, and build their response while they can still read it.
+    db.flush()
+    if contributors is not None:
+        item.contributors = contributors
+    save_to_logging_context({"updated_resource": item.urn})
+
+    if not has_permission(user_data, item, Action.READ).permitted:
+        if should_create_variants:
+            assert_permission(user_data, item, Action.SET_SCORES)
+        response = _score_set_response(item, principal)
+        db.commit()
+        return {"item": item, "should_create_variants": False, "response": response}
+
     db.commit()
     db.refresh(item)
-
-    save_to_logging_context({"updated_resource": item.urn})
-    return {"item": item, "should_create_variants": should_create_variants}
+    return {"item": item, "should_create_variants": should_create_variants, "response": None}
 
 
 class ParseScoreSetUpdate(TypedDict):
@@ -1434,7 +1453,7 @@ def get_score_set_counts_csv(
     score_set = db.query(ScoreSet).filter(ScoreSet.urn == urn).first()
     if not score_set:
         logger.info(msg="Could not fetch the requested counts; No such score set exist.", extra=logging_context())
-        raise HTTPException(status_code=404, detail=f"score set with URN {urn} not found")
+        raise HTTPException(status_code=404, detail=f"score set with URN '{urn}' not found")
 
     assert_permission(user_data, score_set, Action.READ)
 
@@ -1702,7 +1721,7 @@ def get_score_set_annotated_variants(
             msg="Could not fetch the requested pathogenicity evidence lines; No such score set exists.",
             extra=logging_context(),
         )
-        raise HTTPException(status_code=404, detail=f"score set with URN {urn} not found")
+        raise HTTPException(status_code=404, detail=f"score set with URN '{urn}' not found")
 
     assert_permission(user_data, score_set, Action.READ)
 
@@ -1825,7 +1844,7 @@ def get_score_set_annotated_variants_functional_statement(
             msg="Could not fetch the requested functional impact statements; No such score set exists.",
             extra=logging_context(),
         )
-        raise HTTPException(status_code=404, detail=f"score set with URN {urn} not found")
+        raise HTTPException(status_code=404, detail=f"score set with URN '{urn}' not found")
 
     assert_permission(user_data, score_set, Action.READ)
 
@@ -1950,7 +1969,7 @@ def get_score_set_annotated_variants_functional_study_result(
             msg="Could not fetch the requested functional study results; No such score set exists.",
             extra=logging_context(),
         )
-        raise HTTPException(status_code=404, detail=f"score set with URN {urn} not found")
+        raise HTTPException(status_code=404, detail=f"score set with URN '{urn}' not found")
 
     assert_permission(user_data, score_set, Action.READ)
 
@@ -2004,7 +2023,7 @@ def create_score_set(
         assert_permission(user_data, experiment, Action.ADD_SCORE_SET)
 
         # Not allow add score set in meta-analysis experiments.
-        if any(s.meta_analyzes_score_sets for s in experiment.score_sets):
+        if experiment.is_meta_analysis:
             raise HTTPException(
                 status_code=409,
                 detail="Score sets may not be added to a meta-analysis experiment.",
@@ -2122,6 +2141,7 @@ def create_score_set(
             meta_analyzes_experiment_set = meta_analyzes_experiment_sets[0]
             experiment = Experiment(
                 experiment_set=meta_analyzes_experiment_set,
+                is_meta_analysis=True,
                 title=item_create.title,
                 short_description=item_create.short_description,
                 abstract_text=item_create.abstract_text,
@@ -2132,6 +2152,7 @@ def create_score_set(
             )
         else:
             experiment = Experiment(
+                is_meta_analysis=True,
                 title=item_create.title,
                 short_description=item_create.short_description,
                 abstract_text=item_create.abstract_text,
@@ -2329,10 +2350,17 @@ def create_score_set(
         db.commit()
     except IntegrityError as e:
         db.rollback()
+        # The superseder was hidden from the check above, so say no more than that check does when it can't read it.
         if is_replaces_id_unique_violation(e):
             raise HTTPException(
                 status_code=409,
-                detail="The requested score set has already been superseded.",
+                detail="This score set has already been superseded.",
+            )
+        # Another user's private meta-analysis experiment, hidden from the search above, holds the experiment set.
+        if is_meta_analysis_experiment_unique_violation(e):
+            raise HTTPException(
+                status_code=409,
+                detail="A meta-analysis of these score sets is in progress by another user.",
             )
         raise
     db.refresh(item)
@@ -2451,7 +2479,7 @@ def _upload_score_set_variant_data(
     item = db.query(ScoreSet).filter(ScoreSet.urn == urn).one_or_none()
     if not item or not item.urn:
         logger.info(msg="Failed to create variants; The requested score set does not exist.", extra=logging_context())
-        return None
+        raise HTTPException(status_code=404, detail=f"score set with URN '{urn}' not found")
 
     assert_permission(user_data, item, Action.UPDATE)
     assert_permission(user_data, item, Action.SET_SCORES)
@@ -2676,8 +2704,11 @@ def _update_score_set_with_variants(
         item_update=item_update_partial,
         exclude_unset=True,
         user_data=user_data,
+        principal=principal,
         existing_item=existing_item,
     )
+    if itemUpdateResult["response"] is not None:
+        return itemUpdateResult["response"]
     updatedItem = itemUpdateResult["item"]
     should_create_variants = itemUpdateResult.get("should_create_variants", False)
 
@@ -2762,8 +2793,10 @@ def update_score_set(
     # is converted to instance of ScoreSetUpdateAllOptional to match expected input of score_set_update function
     score_set_update_item = score_set.ScoreSetUpdateAllOptional.model_validate(item_update.model_dump())
     itemUpdateResult = score_set_update(
-        db=db, urn=urn, item_update=score_set_update_item, exclude_unset=False, user_data=user_data
+        db=db, urn=urn, item_update=score_set_update_item, exclude_unset=False, user_data=user_data, principal=principal
     )
+    if itemUpdateResult["response"] is not None:
+        return itemUpdateResult["response"]
     updatedItem = itemUpdateResult["item"]
     should_create_variants = itemUpdateResult["should_create_variants"]
 
@@ -2852,7 +2885,21 @@ def delete_score_set(
 
     assert_permission(user_data, item, Action.DELETE)
 
+    experiment = item.experiment
     db.delete(item)
+
+    # A meta-analysis experiment only holds meta-analyses, and an experiment set holds at most one, so an empty one
+    # would refuse the set's next meta-analysis (ix_experiments_meta_analysis_experiment_set_id).
+    if experiment.is_meta_analysis:
+        db.flush()
+        if not db.scalar(select(exists().where(ScoreSet.experiment_id == experiment.id))):
+            try:
+                with db.begin_nested():
+                    db.delete(experiment)
+            except IntegrityError:
+                # A score set this caller can't see still belongs to it, so it isn't empty.
+                pass
+
     db.commit()
 
 

@@ -38,6 +38,7 @@ from mavedb.models.score_set import ScoreSet
 from mavedb.models.user import User
 from mavedb.models.variant import Variant
 from tests.helpers.constants import EXTRA_USER, TEST_MINIMAL_VARIANT, TEST_SEQ_SCORESET, TEST_USER
+from tests.helpers.util.publication import mark_published
 from tests.helpers.util.query_plan import captured_statements
 
 
@@ -153,10 +154,12 @@ def _second_score_set(
         licence_id=base.licence_id,
         superseded_score_set_id=superseded_score_set_id,
     )
-    score_set.private = private
     score_set.created_by = owner
     score_set.modified_by = owner
     session.add(score_set)
+    if not private:
+        session.flush()
+        mark_published(session, score_set)
     session.commit()
     session.refresh(score_set)
     return score_set
@@ -443,7 +446,8 @@ def test_calibration_gate_withholds_classification(session, setup_lib_db_with_sc
     nt = _allele(session, "nt-N", level="cdna", clingen_allele_id="CA123")
     variant = _variant(session, public, 1, data={"score_data": {"score": 1.0}})
     _link(session, _record(session, variant, assay_level="cdna"), nt, is_authoritative=True)
-    _calibration(session, public, variants=[variant], functional="abnormal", private=True)
+    # A private calibration is never primary (#893).
+    _calibration(session, public, variants=[variant], functional="abnormal", private=True, primary=False)
 
     anonymous = get_allele_measurements(session, "CA123", user_data=None)
     assert len(anonymous) == 1

@@ -144,7 +144,7 @@ def fetch_collection(
     item = db.execute(select(Collection).where(Collection.urn == urn)).scalars().one_or_none()
     if not item:
         logger.debug(msg="The requested collection does not exist.", extra=logging_context())
-        raise HTTPException(status_code=404, detail=f"Collection with URN {urn} not found")
+        raise HTTPException(status_code=404, detail=f"collection with URN '{urn}' not found")
 
     assert_permission(user_data, item, Action.READ)
     # filter score set and experiment associations based on user permissions
@@ -322,7 +322,7 @@ def update_collection(
             msg="Failed to update collection; The requested collection does not exist.",
             extra=logging_context(),
         )
-        raise HTTPException(status_code=404, detail=f"collection with URN {urn} not found")
+        raise HTTPException(status_code=404, detail=f"collection with URN '{urn}' not found")
 
     assert_permission(user_data, item, Action.UPDATE)
 

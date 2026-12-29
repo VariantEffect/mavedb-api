@@ -12,6 +12,7 @@ from mavedb.models.score_calibration_functional_classification import ScoreCalib
 from mavedb.models.user import User
 from mavedb.view_models.score_calibration import ScoreCalibrationCreate, ScoreCalibrationWithScoreSetUrn
 from tests.helpers.constants import TEST_BRNICH_SCORE_CALIBRATION_RANGE_BASED
+from tests.helpers.util.publication import mark_published
 
 if TYPE_CHECKING:
     from fastapi.testclient import TestClient
@@ -108,8 +109,7 @@ def add_pathogenicity_calibration(db, score_set, variants_in_abnormal_range, urn
     ``functional_classification_of_variant`` consults to classify a variant.
     """
     # A public calibration is only readable when its score set is too.
-    score_set.private = False
-    db.add(score_set)
+    mark_published(db, score_set)
 
     calibration = ScoreCalibration(
         score_set_id=score_set.id,

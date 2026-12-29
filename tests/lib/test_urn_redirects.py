@@ -2,6 +2,8 @@
 
 # ruff: noqa: E402
 
+from datetime import date
+
 import pytest
 
 # The module under test reaches fastapi and starlette directly, and arq, biocommons and cdot through
@@ -93,6 +95,7 @@ class TestForwardedPath:
                 record = getattr(record, attribute)
 
             record.private = False
+            record.published_date = date(2024, 1, 1)
 
             # A redirect row is unique on the URN it retires, so every type needs its own.
             retired_urn = generate_temp_urn()
@@ -125,7 +128,13 @@ class TestForwardedPath:
         retired_urn, record = retired[entity_type]
         route = ENTITY_TYPES[entity_type]["route"]
 
-        record.private = True
+        # A private record has no published date and nothing public under it (#893), so the records below this
+        # one, which come before it in ENTITY_TYPES, are withdrawn with it.
+        entity_types = list(ENTITY_TYPES)
+        for withdrawn_type in entity_types[: entity_types.index(entity_type) + 1]:
+            _, withdrawn = retired[withdrawn_type]
+            withdrawn.private = True
+            withdrawn.published_date = None
         session.commit()
 
         assert forwarded_path(session, f"/api/v1/{route}/{retired_urn}") is None

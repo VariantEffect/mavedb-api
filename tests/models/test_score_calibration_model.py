@@ -65,3 +65,26 @@ def test_score_calibration_deleting_the_score_set_removes_every_version(session,
     session.commit()
 
     assert session.scalars(select(ScoreCalibration)).all() == []
+
+
+def test_score_calibration_private_marked_primary_is_rejected(session, setup_lib_db_with_score_set):
+    user = session.scalars(select(User).where(User.username == TEST_USER["username"])).one()
+    calibration = ScoreCalibration(
+        title="Private",
+        score_set=setup_lib_db_with_score_set,
+        disease_term_id=get_generic_disease_term(session).id,
+        created_by=user,
+        modified_by=user,
+    )
+    session.add(calibration)
+    session.commit()
+
+    calibration.primary = True
+
+    with pytest.raises(IntegrityError) as refusal:
+        session.flush()
+    session.rollback()
+
+    assert refusal.value.orig.diag.constraint_name == "ck_score_calibrations_primary_is_public"
+    session.refresh(calibration)
+    assert calibration.private and not calibration.primary

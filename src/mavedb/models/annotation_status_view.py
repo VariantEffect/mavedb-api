@@ -10,8 +10,7 @@ property of any one score set. Resolve a score set's alleles and variants throug
 ``lib.clingen.alleles.get_alleles_for_score_set``) and look those subjects up here.
 
 The migration creates the view ``WITH (security_invoker = true)``, so row-level security policies added to
-``annotation_status`` (#808) will apply to whoever queries it. The view built from this module by ``create_all``,
-which tests use, doesn't set the option.
+``annotation_status`` (#808) will apply to whoever queries it.
 """
 
 from sqlalchemy import func, select

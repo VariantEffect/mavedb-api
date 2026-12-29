@@ -11,6 +11,7 @@ by the worker settings and other modules. Additionally, a job registry
 is provided for ARQ worker configuration.
 """
 
+from mavedb.worker.jobs.data_management.publication import mark_alleles_published_for_score_set
 from mavedb.worker.jobs.data_management.views import (
     refresh_materialized_views,
     refresh_published_variants_view,
@@ -47,6 +48,7 @@ __all__ = [
     "submit_uniprot_mapping_jobs_for_score_set",
     "link_gnomad_variants",
     # Data management jobs
+    "mark_alleles_published_for_score_set",
     "refresh_materialized_views",
     "refresh_published_variants_view",
     # Job registry and utilities

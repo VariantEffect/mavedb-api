@@ -16,7 +16,7 @@ import jsonschema
 import pandas as pd
 import pytest
 from humps import camelize
-from sqlalchemy import insert, select, text
+from sqlalchemy import event, insert, select, text
 
 arq = pytest.importorskip("arq")
 cdot = pytest.importorskip("cdot")
@@ -95,7 +95,6 @@ from tests.helpers.constants import (
     VALID_CLINGEN_CA_ID,
     VALID_VARIANT_URN,
 )
-from tests.helpers.dependency_overrider import DependencyOverrider
 from tests.helpers.util.annotation import AlleleSpec, GroupSpec, seed_mapping_record
 from tests.helpers.util.collection import create_collection
 from tests.helpers.util.common import (
@@ -518,9 +517,7 @@ def test_cannot_lock_owner_out_of_superseding_their_own_score_set(
     assert response.json().get("supersedingScoreSet") is None
 
 
-def test_contributor_can_supersede_score_set(
-    session, data_provider, client, setup_router_db, data_files, extra_user_app_overrides
-):
+def test_contributor_can_supersede_score_set(client_for, session, data_provider, client, setup_router_db, data_files):
     """A contributor to a published score set may record its successor, as well as its owner."""
     experiment = create_experiment(client, {"contributors": [{"orcidId": EXTRA_USER["username"]}]})
     score_set = create_seq_score_set(
@@ -536,8 +533,8 @@ def test_contributor_can_supersede_score_set(
     score_set_post_payload["supersededScoreSetUrn"] = published["urn"]
 
     # The extra user contributes to the score set but does not own it.
-    with DependencyOverrider(extra_user_app_overrides):
-        response = client.post("/api/v1/score-sets/", json=score_set_post_payload)
+    extra_user_client = client_for(EXTRA_USER)
+    response = extra_user_client.post("/api/v1/score-sets/", json=score_set_post_payload)
 
     assert response.status_code == 200
     assert response.json()["supersededScoreSet"]["urn"] == published["urn"]
@@ -999,16 +996,40 @@ def test_cannot_get_other_user_private_score_set(session, client, setup_router_d
     assert f"score set with URN '{score_set['urn']}' not found" in response_data["detail"]
 
 
-def test_anonymous_user_cannot_get_user_private_score_set(session, client, setup_router_db, anonymous_app_overrides):
+def test_anonymous_user_cannot_get_user_private_score_set(anonymous_client, session, client, setup_router_db):
     experiment = create_experiment(client)
     score_set = create_seq_score_set(client, experiment["urn"])
     change_ownership(session, score_set["urn"], ScoreSetDbModel)
-    with DependencyOverrider(anonymous_app_overrides):
-        response = client.get(f"/api/v1/score-sets/{score_set['urn']}")
+    response = anonymous_client.get(f"/api/v1/score-sets/{score_set['urn']}")
 
     assert response.status_code == 404
     response_data = response.json()
     assert f"score set with URN '{score_set['urn']}' not found" in response_data["detail"]
+
+
+def _remove_all_contributors(contributor_client, score_set, experiment_urn, via):
+    if via == "put":
+        payload = deepcopy(TEST_MINIMAL_SEQ_SCORESET)
+        payload.update({"experimentUrn": experiment_urn, "contributors": []})
+        return contributor_client.put(f"/api/v1/score-sets/{score_set['urn']}", json=payload)
+    return contributor_client.patch(
+        f"/api/v1/score-sets-with-variants/{score_set['urn']}", data={"contributors": json.dumps([])}
+    )
+
+
+@pytest.mark.parametrize("via", ["put", "patch"], ids=["put", "patch"])
+def test_update_score_set_contributor_removes_themselves_answers_then_hides_it(owner_client, make_contributor, via):
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    contributor_client = make_contributor(score_set["urn"], ScoreSetDbModel)
+
+    response = _remove_all_contributors(contributor_client, score_set, experiment["urn"], via)
+
+    assert response.status_code == 200
+    assert response.json()["urn"] == score_set["urn"]
+    assert response.json()["contributors"] == []
+    assert contributor_client.get(f"/api/v1/score-sets/{score_set['urn']}").status_code == 404
+    assert owner_client.get(f"/api/v1/score-sets/{score_set['urn']}").json()["contributors"] == []
 
 
 def test_contributor_can_get_other_users_private_score_set(session, client, setup_router_db):
@@ -1058,15 +1079,14 @@ def test_contributor_can_get_other_users_private_score_set(session, client, setu
         assert (key, expected_response[key]) == (key, response_data[key])
 
 
-def test_admin_can_get_other_user_private_score_set(session, client, admin_app_overrides, setup_router_db):
-    experiment = create_experiment(client)
-    score_set = create_seq_score_set(client, experiment["urn"])
+def test_admin_can_get_other_user_private_score_set(owner_client, admin_client, session):
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
     expected_response = update_expected_response_for_created_resources(
         deepcopy(TEST_MINIMAL_SEQ_SCORESET_RESPONSE), experiment, score_set
     )
     expected_response["experiment"].update({"numScoreSets": 1})
-    with DependencyOverrider(admin_app_overrides):
-        response = client.get(f"/api/v1/score-sets/{score_set['urn']}")
+    response = admin_client.get(f"/api/v1/score-sets/{score_set['urn']}")
 
     assert response.status_code == 200
     response_data = response.json()
@@ -1131,19 +1151,20 @@ def test_get_score_sets_with_whitespace_around_urns_in_mixed_list_returns_404(cl
 
 
 def test_show_score_sets_anonymous_can_fetch_public_score_sets(
-    session, client, setup_router_db, anonymous_app_overrides, data_provider, data_files
+    owner_client, anonymous_client, session, data_provider, data_files
 ):
-    experiment = create_experiment(client)
-    score_set = create_seq_score_set(client, experiment["urn"])
-    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(
+        owner_client, session, data_provider, score_set, data_files / "scores.csv"
+    )
     with patch.object(arq.ArqRedis, "enqueue_job", return_value=None):
-        published_score_set = publish_score_set(client, score_set["urn"])
+        published_score_set = publish_score_set(owner_client, score_set["urn"])
 
-    with DependencyOverrider(anonymous_app_overrides):
-        response = client.get(
-            "/api/v1/score-sets/",
-            params={"urns": published_score_set["urn"]},
-        )
+    response = anonymous_client.get(
+        "/api/v1/score-sets/",
+        params={"urns": published_score_set["urn"]},
+    )
 
     assert response.status_code == 200
     response_data = response.json()
@@ -1151,19 +1172,16 @@ def test_show_score_sets_anonymous_can_fetch_public_score_sets(
     assert response_data[0]["urn"] == published_score_set["urn"]
 
 
-def test_show_score_sets_anonymous_cannot_fetch_private_score_sets(
-    session, client, setup_router_db, anonymous_app_overrides
-):
+def test_show_score_sets_anonymous_cannot_fetch_private_score_sets(anonymous_client, session, client, setup_router_db):
     experiment = create_experiment(client)
     score_set = create_seq_score_set(client, experiment["urn"])
     # Score set is private (not published); change ownership so it belongs to another user
     change_ownership(session, score_set["urn"], ScoreSetDbModel)
 
-    with DependencyOverrider(anonymous_app_overrides):
-        response = client.get(
-            "/api/v1/score-sets/",
-            params={"urns": score_set["urn"]},
-        )
+    response = anonymous_client.get(
+        "/api/v1/score-sets/",
+        params={"urns": score_set["urn"]},
+    )
 
     assert response.status_code == 404
     assert f"score set with URN '{score_set['urn']}' not found" in response.json()["detail"]
@@ -1201,7 +1219,7 @@ def test_show_score_sets_authenticated_user_cannot_fetch_other_users_private_sco
 
 
 def test_show_score_sets_mixed_public_and_private_returns_404(
-    session, client, setup_router_db, anonymous_app_overrides, data_provider, data_files
+    anonymous_client, session, client, setup_router_db, data_provider, data_files
 ):
     experiment = create_experiment(client)
     public_score_set = create_seq_score_set(client, experiment["urn"])
@@ -1214,11 +1232,10 @@ def test_show_score_sets_mixed_public_and_private_returns_404(
     # Make private_score_set belong to a different user to make it inaccessible anonymously
     change_ownership(session, private_score_set["urn"], ScoreSetDbModel)
 
-    with DependencyOverrider(anonymous_app_overrides):
-        response = client.get(
-            "/api/v1/score-sets/",
-            params={"urns": f"{published_score_set['urn']},{private_score_set['urn']}"},
-        )
+    response = anonymous_client.get(
+        "/api/v1/score-sets/",
+        params={"urns": f"{published_score_set['urn']},{private_score_set['urn']}"},
+    )
 
     assert response.status_code == 404
     assert f"score set with URN '{private_score_set['urn']}' not found" in response.json()["detail"]
@@ -1270,27 +1287,28 @@ def test_can_add_contributor_in_both_experiment_and_score_set(session, client, s
     indirect=["mock_publication_fetch"],
 )
 def test_extra_user_can_only_view_published_score_calibrations_in_score_set(
-    client, setup_router_db, extra_user_app_overrides, mock_publication_fetch, session, data_provider, data_files
+    owner_client, outsider_client, mock_publication_fetch, session, data_provider, data_files
 ):
-    experiment = create_experiment(client)
-    score_set = create_seq_score_set(client, experiment["urn"])
-    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(
+        owner_client, session, data_provider, score_set, data_files / "scores.csv"
+    )
 
     with patch.object(arq.ArqRedis, "enqueue_job", return_value=None) as worker_queue:
-        published_score_set = publish_score_set(client, score_set["urn"])
+        published_score_set = publish_score_set(owner_client, score_set["urn"])
         worker_queue.assert_called_once()
 
     create_test_score_calibration_in_score_set_via_client(
-        client, published_score_set["urn"], deepcamelize(TEST_BRNICH_SCORE_CALIBRATION_RANGE_BASED)
+        owner_client, published_score_set["urn"], deepcamelize(TEST_BRNICH_SCORE_CALIBRATION_RANGE_BASED)
     )
     public_calibration = create_publish_and_promote_score_calibration(
-        client,
+        owner_client,
         published_score_set["urn"],
         deepcamelize(TEST_BRNICH_SCORE_CALIBRATION_RANGE_BASED),
     )
 
-    with DependencyOverrider(extra_user_app_overrides):
-        response = client.get(f"/api/v1/score-sets/{published_score_set['urn']}")
+    response = outsider_client.get(f"/api/v1/score-sets/{published_score_set['urn']}")
 
     assert response.status_code == 200
     response_data = response.json()
@@ -1599,19 +1617,30 @@ def test_cannot_add_scores_to_other_user_score_set(session, client, setup_router
     assert f"score set with URN '{score_set['urn']}' not found" in response_data["detail"]
 
 
+def test_upload_scores_unknown_score_set_returns_not_found(client, setup_lib_db):
+    urn = "tmp:00000000-0000-0000-0000-000000000000"
+    response = client.post(
+        f"/api/v1/score-sets/{urn}/variants/data",
+        files={"scores_file": ("scores.csv", b"hgvs_nt,hgvs_pro,score\nc.1A>G,,1.0\n", "text/csv")},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == f"score set with URN '{urn}' not found"
+
+
 # A user should not be able to add scores to another users' score set. Therefore, they should also not be able
 # to add scores and counts. So long as this test passes (a user cannot add scores to another users' score set),
 # they necessarily will not be able to add scores and counts-- so omit the test for adding scores + counts.
 def test_anonymous_cannot_add_scores_to_other_user_score_set(
-    session, client, setup_router_db, data_files, anonymous_app_overrides
+    anonymous_client, session, client, setup_router_db, data_files
 ):
     experiment = create_experiment(client)
     score_set = create_seq_score_set(client, experiment["urn"])
     change_ownership(session, score_set["urn"], ScoreSetDbModel)
     scores_csv_path = data_files / "scores.csv"
 
-    with open(scores_csv_path, "rb") as scores_file, DependencyOverrider(anonymous_app_overrides):
-        response = client.post(
+    with open(scores_csv_path, "rb") as scores_file:
+        response = anonymous_client.post(
             f"/api/v1/score-sets/{score_set['urn']}/variants/data",
             files={"scores_file": (scores_csv_path.name, scores_file, "text/csv")},
         )
@@ -1740,20 +1769,17 @@ def test_contributor_can_add_scores_and_counts_to_other_user_score_set(
     assert score_set == response_data
 
 
-def test_admin_can_add_scores_to_other_user_score_set(
-    session, client, setup_router_db, data_files, mock_s3_client, admin_app_overrides
-):
-    experiment = create_experiment(client)
-    score_set = create_seq_score_set(client, experiment["urn"])
+def test_admin_can_add_scores_to_other_user_score_set(owner_client, admin_client, session, data_files, mock_s3_client):
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
     scores_csv_path = data_files / "scores.csv"
 
     with (
         open(scores_csv_path, "rb") as scores_file,
-        DependencyOverrider(admin_app_overrides),
         patch.object(arq.ArqRedis, "enqueue_job", return_value=None) as queue,
         patch.object(mock_s3_client, "upload_fileobj", return_value=None),
     ):
-        response = client.post(
+        response = admin_client.post(
             f"/api/v1/score-sets/{score_set['urn']}/variants/data",
             files={"scores_file": (scores_csv_path.name, scores_file, "text/csv")},
         )
@@ -1951,7 +1977,11 @@ def test_publish_score_set(session, data_provider, client, setup_router_db, data
     publish_job_functions = session.scalars(
         select(JobRun.job_function).where(JobRun.pipeline_id == publish_pipeline.id)
     ).all()
-    assert sorted(publish_job_functions) == ["refresh_published_variants_view", "start_pipeline"]
+    assert sorted(publish_job_functions) == [
+        "mark_alleles_published_for_score_set",
+        "refresh_published_variants_view",
+        "start_pipeline",
+    ]
 
     db_score_set = session.scalars(
         select(ScoreSetDbModel).where(ScoreSetDbModel.urn == published_score_set["urn"])
@@ -1987,6 +2017,26 @@ def test_publish_score_set(session, data_provider, client, setup_router_db, data
         select(VariantDbModel).join(ScoreSetDbModel).where(ScoreSetDbModel.urn == score_set["urn"])
     ).scalars()
     assert all([variant.urn.startswith("urn:mavedb:") for variant in score_set_variants])
+
+
+def test_publish_score_set_with_private_parents_makes_all_three_public(
+    session, data_provider, client, setup_router_db, data_files
+):
+    experiment = create_experiment(client)
+    score_set = create_seq_score_set(client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+    unpublished = session.scalars(select(ScoreSetDbModel).where(ScoreSetDbModel.urn == score_set["urn"])).one()
+    assert unpublished.experiment.private and unpublished.experiment.experiment_set.private
+
+    with patch.object(arq.ArqRedis, "enqueue_job", return_value=None):
+        published_score_set = publish_score_set(client, score_set["urn"])
+
+    session.expire_all()
+    published = session.scalars(select(ScoreSetDbModel).where(ScoreSetDbModel.urn == published_score_set["urn"])).one()
+    # The parent keys are checked at the commit, so the three rows became public in one transaction (#893).
+    for record in (published, published.experiment, published.experiment.experiment_set):
+        assert record.private is False
+        assert record.published_date == date.today()
 
 
 def test_cannot_publish_an_already_published_score_set(session, data_provider, client, setup_router_db, data_files):
@@ -2191,7 +2241,7 @@ def test_recently_published_returns_published_score_sets(session, data_provider,
     indirect=["mock_publication_fetch"],
 )
 def test_recently_published_withholds_private_calibrations_from_anonymous_users(
-    session, data_provider, client, setup_router_db, data_files, anonymous_app_overrides, mock_publication_fetch
+    owner_client, anonymous_client, session, data_provider, data_files, mock_publication_fetch
 ):
     """A published score set can carry an unpublished calibration.
 
@@ -2199,25 +2249,24 @@ def test_recently_published_withholds_private_calibrations_from_anonymous_users(
     rule is stricter than its score set's, so it needs its own filter. Without it the listing served every
     private calibration's thresholds to anyone.
     """
-    experiment = create_experiment(client)
+    experiment = create_experiment(owner_client)
     score_set = create_seq_score_set_with_mapped_variants(
-        client, session, data_provider, experiment["urn"], data_files / "scores.csv"
+        owner_client, session, data_provider, experiment["urn"], data_files / "scores.csv"
     )
     create_test_score_calibration_in_score_set_via_client(
-        client, score_set["urn"], deepcamelize(TEST_BRNICH_SCORE_CALIBRATION_RANGE_BASED)
+        owner_client, score_set["urn"], deepcamelize(TEST_BRNICH_SCORE_CALIBRATION_RANGE_BASED)
     )
 
     with patch.object(arq.ArqRedis, "enqueue_job", return_value=None):
-        published = publish_score_set(client, score_set["urn"])
+        published = publish_score_set(owner_client, score_set["urn"])
 
     # The owner sees their own private calibration.
-    owner_response = client.get("/api/v1/score-sets/recently-published")
+    owner_response = owner_client.get("/api/v1/score-sets/recently-published")
     assert owner_response.status_code == 200
     owner_entry = next(ss for ss in owner_response.json() if ss["urn"] == published["urn"])
     assert len(owner_entry.get("scoreCalibrations") or []) == 1
 
-    with DependencyOverrider(anonymous_app_overrides):
-        anonymous_response = client.get("/api/v1/score-sets/recently-published")
+    anonymous_response = anonymous_client.get("/api/v1/score-sets/recently-published")
 
     assert anonymous_response.status_code == 200
     anonymous_entry = next(ss for ss in anonymous_response.json() if ss["urn"] == published["urn"])
@@ -2266,17 +2315,18 @@ def test_recently_published_rejects_limit_of_zero(client, setup_router_db):
 
 
 def test_recently_published_accessible_to_anonymous_user(
-    session, data_provider, client, setup_router_db, data_files, anonymous_app_overrides
+    owner_client, anonymous_client, session, data_provider, data_files
 ):
-    experiment = create_experiment(client)
-    score_set = create_seq_score_set(client, experiment["urn"])
-    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(
+        owner_client, session, data_provider, score_set, data_files / "scores.csv"
+    )
 
     with patch.object(arq.ArqRedis, "enqueue_job", return_value=None):
-        published = publish_score_set(client, score_set["urn"])
+        published = publish_score_set(owner_client, score_set["urn"])
 
-    with DependencyOverrider(anonymous_app_overrides):
-        response = client.get("/api/v1/score-sets/recently-published")
+    response = anonymous_client.get("/api/v1/score-sets/recently-published")
 
     assert response.status_code == 200
     returned_urns = [ss["urn"] for ss in response.json()]
@@ -2300,17 +2350,18 @@ def test_cannot_publish_other_user_private_score_set(session, data_provider, cli
 
 
 def test_anonymous_cannot_publish_user_private_score_set(
-    session, data_provider, client, setup_router_db, data_files, anonymous_app_overrides
+    owner_client, anonymous_client, session, data_provider, data_files
 ):
-    experiment = create_experiment(client)
-    score_set = create_seq_score_set(client, experiment["urn"])
-    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(
+        owner_client, session, data_provider, score_set, data_files / "scores.csv"
+    )
 
     with (
-        DependencyOverrider(anonymous_app_overrides),
         patch.object(arq.ArqRedis, "enqueue_job", return_value=None) as queue,
     ):
-        response = client.post(f"/api/v1/score-sets/{score_set['urn']}/publish")
+        response = anonymous_client.post(f"/api/v1/score-sets/{score_set['urn']}/publish")
         assert response.status_code == 401
         queue.assert_not_called()
         response_data = response.json()
@@ -2341,18 +2392,17 @@ def test_contributor_cannot_publish_other_users_score_set(session, data_provider
     assert f"insufficient permissions on score set with URN '{score_set['urn']}'" in response_data["detail"]
 
 
-def test_admin_can_publish_other_user_private_score_set(
-    session, data_provider, client, admin_app_overrides, setup_router_db, data_files
-):
-    experiment = create_experiment(client)
-    score_set = create_seq_score_set(client, experiment["urn"])
-    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+def test_admin_can_publish_other_user_private_score_set(owner_client, admin_client, session, data_provider, data_files):
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(
+        owner_client, session, data_provider, score_set, data_files / "scores.csv"
+    )
 
     with (
-        DependencyOverrider(admin_app_overrides),
         patch.object(arq.ArqRedis, "enqueue_job", return_value=None) as queue,
     ):
-        response = client.post(f"/api/v1/score-sets/{score_set['urn']}/publish")
+        response = admin_client.post(f"/api/v1/score-sets/{score_set['urn']}/publish")
         assert response.status_code == 200
         queue.assert_called_once()
 
@@ -2676,23 +2726,24 @@ def test_cannot_add_score_set_to_meta_analysis_experiment(session, data_provider
 
 
 def test_create_score_set_in_others_private_meta_analysis_experiment_reported_as_missing(
-    session, data_provider, client, setup_router_db, data_files, extra_user_app_overrides
+    owner_client, outsider_client, session, data_provider, data_files
 ):
-    experiment = create_experiment(client)
-    score_set = create_seq_score_set(client, experiment["urn"])
-    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(
+        owner_client, session, data_provider, score_set, data_files / "scores.csv"
+    )
     with patch.object(arq.ArqRedis, "enqueue_job", return_value=None):
-        published_score_set = publish_score_set(client, score_set["urn"])
+        published_score_set = publish_score_set(owner_client, score_set["urn"])
 
     private_meta_score_set = create_seq_score_set(
-        client, None, update={"metaAnalyzesScoreSetUrns": [published_score_set["urn"]]}
+        owner_client, None, update={"metaAnalyzesScoreSetUrns": [published_score_set["urn"]]}
     )
     payload = {**deepcopy(TEST_MINIMAL_SEQ_SCORESET), "experimentUrn": private_meta_score_set["experiment"]["urn"]}
     missing_payload = {**payload, "experimentUrn": "urn:mavedb:00099999-a"}
 
-    with DependencyOverrider(extra_user_app_overrides):
-        response = client.post("/api/v1/score-sets/", json=payload)
-        missing_response = client.post("/api/v1/score-sets/", json=missing_payload)
+    response = outsider_client.post("/api/v1/score-sets/", json=payload)
+    missing_response = outsider_client.post("/api/v1/score-sets/", json=missing_payload)
 
     for sent, received in ((payload, response), (missing_payload, missing_response)):
         assert received.status_code == 404
@@ -2817,18 +2868,20 @@ def test_multiple_score_set_meta_analysis_multiple_experiment_sets_with_differen
 
 
 def test_meta_analysis_single_experiment_set_conflicts_with_other_users_private_meta_analysis(
-    session, data_provider, client, setup_router_db, data_files, extra_user_app_overrides
+    owner_client, outsider_client, session, data_provider, data_files
 ):
-    experiment = create_experiment(client)
-    score_set = create_seq_score_set(client, experiment["urn"])
-    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(
+        owner_client, session, data_provider, score_set, data_files / "scores.csv"
+    )
 
     with patch.object(arq.ArqRedis, "enqueue_job", return_value=None) as worker_queue:
-        published_score_set = publish_score_set(client, score_set["urn"])
+        published_score_set = publish_score_set(owner_client, score_set["urn"])
         worker_queue.assert_called_once()
 
     private_meta_score_set = create_seq_score_set(
-        client,
+        owner_client,
         None,
         update={
             "title": "Private Meta Analysis Title",
@@ -2843,8 +2896,7 @@ def test_meta_analysis_single_experiment_set_conflicts_with_other_users_private_
     score_set_post_payload.update(
         {"title": "Test Meta Analysis", "metaAnalyzesScoreSetUrns": [published_score_set["urn"]]}
     )
-    with DependencyOverrider(extra_user_app_overrides):
-        response = client.post("/api/v1/score-sets/", json=score_set_post_payload)
+    response = outsider_client.post("/api/v1/score-sets/", json=score_set_post_payload)
 
     assert response.status_code == 409
     assert response.json()["detail"] == "A meta-analysis of these score sets is in progress by another user."
@@ -2858,29 +2910,33 @@ def test_meta_analysis_single_experiment_set_conflicts_with_other_users_private_
         assert private_value not in response.text
 
     private_experiment_score_sets = session.scalars(
-        select(ScoreSetDbModel).join(ExperimentDbModel).where(ExperimentDbModel.urn == private_experiment_urn)
+        select(ScoreSetDbModel).join(ScoreSetDbModel.experiment).where(ExperimentDbModel.urn == private_experiment_urn)
     ).all()
     assert [ss.urn for ss in private_experiment_score_sets] == [private_meta_score_set["urn"]]
 
 
 def test_meta_analysis_multiple_experiment_sets_does_not_reuse_other_users_private_meta_analysis(
-    session, data_provider, client, setup_router_db, data_files, extra_user_app_overrides
+    owner_client, outsider_client, session, data_provider, data_files
 ):
-    experiment_1 = create_experiment(client, {"title": "Experiment 1"})
-    experiment_2 = create_experiment(client, {"title": "Experiment 2"})
-    score_set_1 = create_seq_score_set(client, experiment_1["urn"], update={"title": "Score Set 1"})
-    score_set_1 = mock_worker_variant_insertion(client, session, data_provider, score_set_1, data_files / "scores.csv")
-    score_set_2 = create_seq_score_set(client, experiment_2["urn"], update={"title": "Score Set 2"})
-    score_set_2 = mock_worker_variant_insertion(client, session, data_provider, score_set_2, data_files / "scores.csv")
+    experiment_1 = create_experiment(owner_client, {"title": "Experiment 1"})
+    experiment_2 = create_experiment(owner_client, {"title": "Experiment 2"})
+    score_set_1 = create_seq_score_set(owner_client, experiment_1["urn"], update={"title": "Score Set 1"})
+    score_set_1 = mock_worker_variant_insertion(
+        owner_client, session, data_provider, score_set_1, data_files / "scores.csv"
+    )
+    score_set_2 = create_seq_score_set(owner_client, experiment_2["urn"], update={"title": "Score Set 2"})
+    score_set_2 = mock_worker_variant_insertion(
+        owner_client, session, data_provider, score_set_2, data_files / "scores.csv"
+    )
 
     with patch.object(arq.ArqRedis, "enqueue_job", return_value=None) as worker_queue:
-        published_score_set_1 = publish_score_set(client, score_set_1["urn"])
-        published_score_set_2 = publish_score_set(client, score_set_2["urn"])
+        published_score_set_1 = publish_score_set(owner_client, score_set_1["urn"])
+        published_score_set_2 = publish_score_set(owner_client, score_set_2["urn"])
         worker_queue.assert_called()
 
     meta_analyzes_score_set_urns = [published_score_set_1["urn"], published_score_set_2["urn"]]
     private_meta_score_set = create_seq_score_set(
-        client,
+        owner_client,
         None,
         update={
             "title": "Private Meta Analysis Title",
@@ -2891,19 +2947,18 @@ def test_meta_analysis_multiple_experiment_sets_does_not_reuse_other_users_priva
     )
     private_experiment = private_meta_score_set["experiment"]
 
-    with DependencyOverrider(extra_user_app_overrides):
-        meta_score_set = create_seq_score_set(
-            client,
-            None,
-            update={"title": "Test Meta Analysis", "metaAnalyzesScoreSetUrns": meta_analyzes_score_set_urns},
-        )
-        meta_score_set = mock_worker_variant_insertion(
-            client, session, data_provider, meta_score_set, data_files / "scores.csv"
-        )
+    meta_score_set = create_seq_score_set(
+        outsider_client,
+        None,
+        update={"title": "Test Meta Analysis", "metaAnalyzesScoreSetUrns": meta_analyzes_score_set_urns},
+    )
+    meta_score_set = mock_worker_variant_insertion(
+        outsider_client, session, data_provider, meta_score_set, data_files / "scores.csv"
+    )
 
-        with patch.object(arq.ArqRedis, "enqueue_job", return_value=None) as worker_queue:
-            published_meta_score_set = publish_score_set(client, meta_score_set["urn"])
-            worker_queue.assert_called_once()
+    with patch.object(arq.ArqRedis, "enqueue_job", return_value=None) as worker_queue:
+        published_meta_score_set = publish_score_set(outsider_client, meta_score_set["urn"])
+        worker_queue.assert_called_once()
 
     assert meta_score_set["experiment"]["urn"] != private_experiment["urn"]
     assert meta_score_set["experiment"]["experimentSetUrn"] != private_experiment["experimentSetUrn"]
@@ -2927,45 +2982,89 @@ def test_meta_analysis_multiple_experiment_sets_does_not_reuse_other_users_priva
     assert private_experiment_record.experiment_set.urn == private_experiment["experimentSetUrn"]
 
 
-def test_meta_analysis_joins_other_users_published_meta_analysis_experiment(
-    session, data_provider, client, setup_router_db, data_files, extra_user_app_overrides
-):
+def _published_score_set(client, session, data_provider, data_files):
     experiment = create_experiment(client)
     score_set = create_seq_score_set(client, experiment["urn"])
     score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+    with patch.object(arq.ArqRedis, "enqueue_job", return_value=None):
+        return publish_score_set(client, score_set["urn"])
+
+
+def _experiment_exists(session, urn: str) -> bool:
+    return session.scalar(select(ExperimentDbModel).where(ExperimentDbModel.urn == urn)) is not None
+
+
+def test_delete_score_set_last_meta_analysis_deletes_its_experiment_and_frees_the_set(
+    owner_client, session, data_provider, data_files
+):
+    published = _published_score_set(owner_client, session, data_provider, data_files)
+    update = {"title": "Meta Analysis", "metaAnalyzesScoreSetUrns": [published["urn"]]}
+    meta = create_seq_score_set(owner_client, None, update=update)
+
+    assert owner_client.delete(f"/api/v1/score-sets/{meta['urn']}").status_code == 200
+
+    assert not _experiment_exists(session, meta["experiment"]["urn"])
+    assert _experiment_exists(session, published["experiment"]["urn"])
+    create_seq_score_set(owner_client, None, update=update)
+
+
+def test_delete_score_set_meta_analysis_keeps_the_experiment_another_score_set_uses(
+    owner_client, make_contributor, session, data_provider, data_files
+):
+    published = _published_score_set(owner_client, session, data_provider, data_files)
+    update = {"title": "Meta Analysis", "metaAnalyzesScoreSetUrns": [published["urn"]]}
+    meta = create_seq_score_set(owner_client, None, update=update)
+    contributor_client = make_contributor(meta["experiment"]["urn"], ExperimentDbModel)
+    make_contributor(meta["urn"], ScoreSetDbModel)
+    other_meta = create_seq_score_set(contributor_client, None, update=update)
+    assert other_meta["experiment"]["urn"] == meta["experiment"]["urn"]
+
+    assert owner_client.delete(f"/api/v1/score-sets/{meta['urn']}").status_code == 200
+
+    assert _experiment_exists(session, meta["experiment"]["urn"])
+    assert contributor_client.get(f"/api/v1/score-sets/{other_meta['urn']}").status_code == 200
+
+
+def test_meta_analysis_joins_other_users_published_meta_analysis_experiment(
+    owner_client, outsider_client, session, data_provider, data_files
+):
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(
+        owner_client, session, data_provider, score_set, data_files / "scores.csv"
+    )
 
     with patch.object(arq.ArqRedis, "enqueue_job", return_value=None) as worker_queue:
-        published_score_set = publish_score_set(client, score_set["urn"])
+        published_score_set = publish_score_set(owner_client, score_set["urn"])
         worker_queue.assert_called_once()
 
     other_meta_score_set = create_seq_score_set(
-        client,
+        owner_client,
         None,
         update={"title": "Other Meta Analysis", "metaAnalyzesScoreSetUrns": [published_score_set["urn"]]},
     )
     other_meta_score_set = mock_worker_variant_insertion(
-        client, session, data_provider, other_meta_score_set, data_files / "scores.csv"
+        owner_client, session, data_provider, other_meta_score_set, data_files / "scores.csv"
     )
 
     with patch.object(arq.ArqRedis, "enqueue_job", return_value=None) as worker_queue:
-        published_other_meta_score_set = publish_score_set(client, other_meta_score_set["urn"])
+        published_other_meta_score_set = publish_score_set(owner_client, other_meta_score_set["urn"])
         worker_queue.assert_called_once()
 
     assert published_other_meta_score_set["experiment"]["urn"] == "urn:mavedb:00000001-0"
 
-    with DependencyOverrider(extra_user_app_overrides):
-        meta_score_set = create_seq_score_set(
-            client,
-            None,
-            update={"title": "Test Meta Analysis", "metaAnalyzesScoreSetUrns": [published_score_set["urn"]]},
-        )
-        meta_score_set = mock_worker_variant_insertion(
-            client, session, data_provider, meta_score_set, data_files / "scores.csv"
-        )
+    meta_score_set = create_seq_score_set(
+        outsider_client,
+        None,
+        update={"title": "Test Meta Analysis", "metaAnalyzesScoreSetUrns": [published_score_set["urn"]]},
+    )
+    meta_score_set = mock_worker_variant_insertion(
+        outsider_client, session, data_provider, meta_score_set, data_files / "scores.csv"
+    )
 
-        with patch.object(arq.ArqRedis, "enqueue_job", return_value=None) as worker_queue:
-            published_meta_score_set = publish_score_set(client, meta_score_set["urn"])
-            worker_queue.assert_called_once()
+    with patch.object(arq.ArqRedis, "enqueue_job", return_value=None) as worker_queue:
+        published_meta_score_set = publish_score_set(outsider_client, meta_score_set["urn"])
+        worker_queue.assert_called_once()
 
     assert meta_score_set["experiment"]["urn"] == published_other_meta_score_set["experiment"]["urn"]
     assert published_meta_score_set["urn"] == "urn:mavedb:00000001-0-2"
@@ -3108,7 +3207,7 @@ def test_search_public_score_sets_no_match(session, data_provider, client, setup
 
 
 def test_search_public_score_sets_does_not_disclose_private_sibling_urns(
-    session, data_provider, client, anonymous_app_overrides, setup_router_db, data_files
+    owner_client, anonymous_client, session, data_provider, data_files
 ):
     """A search result's experiment lists only the score set URNs the caller may read.
 
@@ -3117,20 +3216,22 @@ def test_search_public_score_sets_does_not_disclose_private_sibling_urns(
     set on the experiment. The field is gone, and an unknown field is ignored rather than rejected, so the
     old request shape must now be filtered too.
     """
-    experiment = create_experiment(client, {"title": "Experiment 1"})
-    published = create_seq_score_set(client, experiment["urn"], update={"title": "Test Fnord Score Set"})
-    published = mock_worker_variant_insertion(client, session, data_provider, published, data_files / "scores.csv")
+    experiment = create_experiment(owner_client, {"title": "Experiment 1"})
+    published = create_seq_score_set(owner_client, experiment["urn"], update={"title": "Test Fnord Score Set"})
+    published = mock_worker_variant_insertion(
+        owner_client, session, data_provider, published, data_files / "scores.csv"
+    )
 
     with patch.object(arq.ArqRedis, "enqueue_job", return_value=None):
-        published = publish_score_set(client, published["urn"])
+        published = publish_score_set(owner_client, published["urn"])
 
     # Unpublished, and inside the now-public experiment. This is the URN that leaked.
     private = create_seq_score_set(
-        client, published["experiment"]["urn"], update={"title": "Unpublished Fnord Score Set"}
+        owner_client, published["experiment"]["urn"], update={"title": "Unpublished Fnord Score Set"}
     )
 
     # The owner may read both, so the enrichment is permission-scoped rather than a blanket strip.
-    response = client.post("/api/v1/score-sets/search", json={"text": "fnord"})
+    response = owner_client.post("/api/v1/score-sets/search", json={"text": "fnord"})
     assert response.status_code == 200
     assert set(response.json()["scoreSets"][0]["experiment"]["scoreSetUrns"]) == {published["urn"], private["urn"]}
 
@@ -3138,8 +3239,7 @@ def test_search_public_score_sets_does_not_disclose_private_sibling_urns(
         {"text": "fnord"},
         {"text": "fnord", "includeExperimentScoreSetUrnsAndCount": False},
     ):
-        with DependencyOverrider(anonymous_app_overrides):
-            response = client.post("/api/v1/score-sets/search", json=search_payload)
+        response = anonymous_client.post("/api/v1/score-sets/search", json=search_payload)
 
         assert response.status_code == 200
         assert len(response.json()["scoreSets"]) == 1
@@ -3188,8 +3288,11 @@ def _publish_score_set_citing_author(session, data_provider, client, data_files,
 
 # An invalid regex only errors once it is evaluated against an author's name, so each case needs a cited author.
 @pytest.mark.parametrize("search_text", ['"C1q"', "(+)-ABA", "a\\", "[abc", "*"])
+@pytest.mark.parametrize(
+    "mock_publication_fetch", [{"dbName": "PubMed", "identifier": TEST_PUBMED_IDENTIFIER}], indirect=True
+)
 def test_search_public_score_sets_accepts_quote_and_regex_characters(
-    session, data_provider, client, setup_router_db, data_files, search_text
+    session, data_provider, client, setup_router_db, data_files, mock_publication_fetch, search_text
 ):
     _publish_score_set_citing_author(session, data_provider, client, data_files, "Jane Smith")
 
@@ -3199,8 +3302,11 @@ def test_search_public_score_sets_accepts_quote_and_regex_characters(
     assert response.json()["scoreSets"] == []
 
 
+@pytest.mark.parametrize(
+    "mock_publication_fetch", [{"dbName": "PubMed", "identifier": TEST_PUBMED_IDENTIFIER}], indirect=True
+)
 def test_search_public_score_sets_matches_publication_author(
-    session, data_provider, client, setup_router_db, data_files
+    session, data_provider, client, setup_router_db, data_files, mock_publication_fetch
 ):
     score_set = _publish_score_set_citing_author(session, data_provider, client, data_files, "Jane Smith")
 
@@ -3210,8 +3316,11 @@ def test_search_public_score_sets_matches_publication_author(
     assert [item["urn"] for item in response.json()["scoreSets"]] == [score_set["urn"]]
 
 
+@pytest.mark.parametrize(
+    "mock_publication_fetch", [{"dbName": "PubMed", "identifier": TEST_PUBMED_IDENTIFIER}], indirect=True
+)
 def test_search_public_score_sets_matches_publication_author_literally(
-    session, data_provider, client, setup_router_db, data_files
+    session, data_provider, client, setup_router_db, data_files, mock_publication_fetch
 ):
     _publish_score_set_citing_author(session, data_provider, client, data_files, "Jane Smith")
 
@@ -3657,7 +3766,7 @@ def test_cannot_create_multiple_superseding_versions(session, data_provider, cli
 
 
 def test_create_superseding_score_set_conflict_withholds_unreadable_superseding_urn(
-    session, data_provider, client, setup_router_db, data_files, extra_user_app_overrides
+    client_for, session, data_provider, client, setup_router_db, data_files
 ):
     experiment = create_experiment(client)
     score_set = create_seq_score_set(client, experiment["urn"])
@@ -3677,14 +3786,14 @@ def test_create_superseding_score_set_conflict_withholds_unreadable_superseding_
         client, create_experiment(client)["urn"], update={"supersededScoreSetUrn": published["urn"]}
     )
 
-    with DependencyOverrider(extra_user_app_overrides):
-        experiment2 = create_experiment(client)
-        payload = {
-            **deepcopy(TEST_MINIMAL_SEQ_SCORESET),
-            "experimentUrn": experiment2["urn"],
-            "supersededScoreSetUrn": published["urn"],
-        }
-        response = client.post("/api/v1/score-sets/", json=payload)
+    extra_user_client = client_for(EXTRA_USER)
+    experiment2 = create_experiment(extra_user_client)
+    payload = {
+        **deepcopy(TEST_MINIMAL_SEQ_SCORESET),
+        "experimentUrn": experiment2["urn"],
+        "supersededScoreSetUrn": published["urn"],
+    }
+    response = extra_user_client.post("/api/v1/score-sets/", json=payload)
 
     assert response.status_code == 409
     assert response.json()["detail"] == "This score set has already been superseded."
@@ -3731,32 +3840,34 @@ def test_search_score_sets_not_affected_by_an_unpublishing_superseding_versions(
 
 
 def test_anonymous_cannot_delete_other_users_private_scoreset(
-    session, data_provider, client, setup_router_db, data_files, anonymous_app_overrides
+    owner_client, anonymous_client, session, data_provider, data_files
 ):
-    experiment = create_experiment(client)
-    score_set = create_seq_score_set(client, experiment["urn"])
-    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(
+        owner_client, session, data_provider, score_set, data_files / "scores.csv"
+    )
 
-    with DependencyOverrider(anonymous_app_overrides):
-        response = client.delete(f"/api/v1/score-sets/{score_set['urn']}")
+    response = anonymous_client.delete(f"/api/v1/score-sets/{score_set['urn']}")
 
     assert response.status_code == 401
     assert "Could not validate credentials" in response.json()["detail"]
 
 
 def test_anonymous_cannot_delete_other_users_published_scoreset(
-    session, data_provider, client, setup_router_db, data_files, anonymous_app_overrides
+    owner_client, anonymous_client, session, data_provider, data_files
 ):
-    experiment = create_experiment(client)
-    score_set = create_seq_score_set(client, experiment["urn"])
-    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(
+        owner_client, session, data_provider, score_set, data_files / "scores.csv"
+    )
 
     with patch.object(arq.ArqRedis, "enqueue_job", return_value=None) as worker_queue:
-        published_score_set = publish_score_set(client, score_set["urn"])
+        published_score_set = publish_score_set(owner_client, score_set["urn"])
         worker_queue.assert_called_once()
 
-    with DependencyOverrider(anonymous_app_overrides):
-        del_response = client.delete(f"/api/v1/score-sets/{published_score_set['urn']}")
+    del_response = anonymous_client.delete(f"/api/v1/score-sets/{published_score_set['urn']}")
 
     assert del_response.status_code == 401
     del_response_data = del_response.json()
@@ -3825,7 +3936,7 @@ def test_cannot_delete_own_published_scoreset(session, data_provider, client, se
 
 
 def test_contributor_can_delete_other_users_private_scoreset(
-    session, data_provider, client, setup_router_db, data_files, admin_app_overrides
+    session, data_provider, client, setup_router_db, data_files
 ):
     experiment = create_experiment(client)
     score_set = create_seq_score_set(client, experiment["urn"])
@@ -3847,33 +3958,33 @@ def test_contributor_can_delete_other_users_private_scoreset(
     assert f"insufficient permissions on score set with URN '{score_set['urn']}'" in response_data["detail"]
 
 
-def test_admin_can_delete_other_users_private_scoreset(
-    session, data_provider, client, setup_router_db, data_files, admin_app_overrides
-):
-    experiment = create_experiment(client)
-    score_set = create_seq_score_set(client, experiment["urn"])
-    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+def test_admin_can_delete_other_users_private_scoreset(owner_client, admin_client, session, data_provider, data_files):
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(
+        owner_client, session, data_provider, score_set, data_files / "scores.csv"
+    )
 
-    with DependencyOverrider(admin_app_overrides):
-        response = client.delete(f"/api/v1/score-sets/{score_set['urn']}")
+    response = admin_client.delete(f"/api/v1/score-sets/{score_set['urn']}")
 
     assert response.status_code == 200
 
 
 def test_admin_can_delete_other_users_published_scoreset(
-    session, data_provider, client, setup_router_db, data_files, admin_app_overrides
+    owner_client, admin_client, session, data_provider, data_files
 ):
-    experiment = create_experiment(client)
-    score_set = create_seq_score_set(client, experiment["urn"])
-    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(
+        owner_client, session, data_provider, score_set, data_files / "scores.csv"
+    )
 
     with patch.object(arq.ArqRedis, "enqueue_job", return_value=None) as worker_queue:
-        published_score_set = publish_score_set(client, score_set["urn"])
+        published_score_set = publish_score_set(owner_client, score_set["urn"])
         worker_queue.assert_called_once()
 
-    with DependencyOverrider(admin_app_overrides):
-        del_response = client.delete(f"/api/v1/score-sets/{published_score_set['urn']}")
-        assert del_response.status_code == 200
+    del_response = admin_client.delete(f"/api/v1/score-sets/{published_score_set['urn']}")
+    assert del_response.status_code == 200
 
 
 ########################################################################################################################
@@ -5533,7 +5644,7 @@ def test_cannot_get_annotated_variants_for_nonexistent_score_set(client, setup_r
     response_data = response.json()
 
     assert response.status_code == 404
-    assert f"score set with URN {score_set['urn'] + 'xxx'} not found" in response_data["detail"]
+    assert f"score set with URN '{score_set['urn'] + 'xxx'}' not found" in response_data["detail"]
 
 
 @pytest.mark.parametrize("annotation_type", ["pathogenicity-statement", "functional-statement", "study-result"])
@@ -5627,7 +5738,7 @@ def test_annotated_variants_honor_as_of(client, session, data_provider, data_fil
     indirect=["mock_publication_fetch"],
 )
 def test_get_annotated_pathogenicity_evidence_lines_for_score_set(
-    client, session, data_provider, data_files, setup_router_db, admin_app_overrides, mock_publication_fetch
+    client, session, data_provider, data_files, setup_router_db, mock_publication_fetch
 ):
     experiment = create_experiment(client)
     score_set = create_seq_score_set_with_mapped_variants(
@@ -5726,7 +5837,7 @@ def test_nonetype_annotated_pathogenicity_evidence_lines_for_score_set_when_cali
     indirect=["mock_publication_fetch"],
 )
 def test_get_annotated_pathogenicity_evidence_lines_for_score_set_when_some_variants_were_not_mapped(
-    client, session, data_provider, data_files, setup_router_db, admin_app_overrides, mock_publication_fetch
+    client, session, data_provider, data_files, setup_router_db, mock_publication_fetch
 ):
     experiment = create_experiment(client)
     score_set = create_seq_score_set_with_mapped_variants(
@@ -5770,7 +5881,7 @@ def test_get_annotated_pathogenicity_evidence_lines_for_score_set_when_some_vari
     indirect=["mock_publication_fetch"],
 )
 def test_get_annotated_functional_impact_statement_for_score_set(
-    client, session, data_provider, data_files, setup_router_db, admin_app_overrides, mock_publication_fetch
+    client, session, data_provider, data_files, setup_router_db, mock_publication_fetch
 ):
     experiment = create_experiment(client)
     score_set = create_seq_score_set_with_mapped_variants(
@@ -5804,7 +5915,7 @@ def test_get_annotated_functional_impact_statement_for_score_set(
     indirect=["mock_publication_fetch"],
 )
 def test_nonetype_annotated_functional_impact_statement_for_score_set_when_calibrations_not_present(
-    client, session, data_provider, data_files, setup_router_db, admin_app_overrides, mock_publication_fetch
+    client, session, data_provider, data_files, setup_router_db, mock_publication_fetch
 ):
     experiment = create_experiment(client)
     score_set = create_seq_score_set_with_mapped_variants(
@@ -5870,7 +5981,7 @@ def test_nonetype_annotated_functional_impact_statement_for_score_set_when_thres
     indirect=["mock_publication_fetch"],
 )
 def test_get_annotated_functional_impact_statement_for_score_set_when_some_variants_were_not_mapped(
-    client, session, data_provider, data_files, setup_router_db, admin_app_overrides, mock_publication_fetch
+    client, session, data_provider, data_files, setup_router_db, mock_publication_fetch
 ):
     experiment = create_experiment(client)
     score_set = create_seq_score_set_with_mapped_variants(
@@ -5908,7 +6019,7 @@ def test_get_annotated_functional_impact_statement_for_score_set_when_some_varia
     indirect=["mock_publication_fetch"],
 )
 def test_get_annotated_functional_study_result_for_score_set(
-    client, session, data_provider, data_files, setup_router_db, admin_app_overrides, mock_publication_fetch
+    client, session, data_provider, data_files, setup_router_db, mock_publication_fetch
 ):
     experiment = create_experiment(client)
     score_set = create_seq_score_set_with_mapped_variants(
@@ -5970,7 +6081,7 @@ def test_annotated_functional_study_result_exists_for_score_set_when_thresholds_
     indirect=["mock_publication_fetch"],
 )
 def test_annotated_functional_study_result_exists_for_score_set_when_ranges_not_present(
-    client, session, data_provider, data_files, setup_router_db, admin_app_overrides, mock_publication_fetch
+    client, session, data_provider, data_files, setup_router_db, mock_publication_fetch
 ):
     experiment = create_experiment(client)
     score_set = create_seq_score_set_with_mapped_variants(
@@ -6027,7 +6138,7 @@ def test_annotated_functional_study_result_exists_for_score_set_when_thresholds_
     indirect=["mock_publication_fetch"],
 )
 def test_annotated_functional_study_result_exists_for_score_set_when_some_variants_were_not_mapped(
-    client, session, data_provider, data_files, setup_router_db, admin_app_overrides, mock_publication_fetch
+    client, session, data_provider, data_files, setup_router_db, mock_publication_fetch
 ):
     experiment = create_experiment(client)
     score_set = create_seq_score_set_with_mapped_variants(
@@ -6509,7 +6620,7 @@ def test_get_lean_variants_other_user_cannot_read_private(client, session, data_
 
 
 def test_get_lean_variants_anonymous_cannot_read_private(
-    client, session, data_provider, data_files, setup_router_db, anonymous_app_overrides
+    anonymous_client, client, session, data_provider, data_files, setup_router_db
 ):
     experiment = create_experiment(client)
     score_set = create_seq_score_set_with_variants(
@@ -6517,31 +6628,29 @@ def test_get_lean_variants_anonymous_cannot_read_private(
     )
     change_ownership(session, score_set["urn"], ScoreSetDbModel)
 
-    with DependencyOverrider(anonymous_app_overrides):
-        response = client.get(f"/api/v1/score-sets/{score_set['urn']}/variants")
+    response = anonymous_client.get(f"/api/v1/score-sets/{score_set['urn']}/variants")
 
     assert response.status_code == 404
 
 
 def test_get_lean_variants_anonymous_can_read_published(
-    client, session, data_provider, data_files, setup_router_db, anonymous_app_overrides
+    owner_client, anonymous_client, session, data_provider, data_files
 ):
     """A published score set is world-readable, so an anonymous caller gets the full lean set."""
-    experiment = create_experiment(client)
+    experiment = create_experiment(owner_client)
     score_set = create_seq_score_set_with_variants(
-        client, session, data_provider, experiment["urn"], data_files / "scores.csv"
+        owner_client, session, data_provider, experiment["urn"], data_files / "scores.csv"
     )
-    published = publish_score_set(client, score_set["urn"])
+    published = publish_score_set(owner_client, score_set["urn"])
 
-    with DependencyOverrider(anonymous_app_overrides):
-        response = client.get(f"/api/v1/score-sets/{published['urn']}/variants")
+    response = anonymous_client.get(f"/api/v1/score-sets/{published['urn']}/variants")
 
     assert response.status_code == 200
     assert len(response.json()) == 3
 
 
 def test_get_lean_variants_admin_can_read_private(
-    client, session, data_provider, data_files, setup_router_db, admin_app_overrides
+    admin_client, client, session, data_provider, data_files, setup_router_db
 ):
     experiment = create_experiment(client)
     score_set = create_seq_score_set_with_variants(
@@ -6549,8 +6658,7 @@ def test_get_lean_variants_admin_can_read_private(
     )
     change_ownership(session, score_set["urn"], ScoreSetDbModel)
 
-    with DependencyOverrider(admin_app_overrides):
-        response = client.get(f"/api/v1/score-sets/{score_set['urn']}/variants")
+    response = admin_client.get(f"/api/v1/score-sets/{score_set['urn']}/variants")
 
     assert response.status_code == 200
     assert len(response.json()) == 3
@@ -6616,11 +6724,13 @@ def test_get_lean_variants_empty_score_set_streams_an_empty_array(client, sessio
     assert response.content == b"[]"
 
 
-def _get_streamed(app, path, on_body):
-    """Run a GET through the ASGI app, calling ``on_body`` with each body chunk as it's sent.
+def _get_streamed(client, path, on_body):
+    """Run a GET through ``client``'s ASGI app with its credentials, calling ``on_body`` with each body chunk as
+    it's sent.
 
     TestClient collects the whole body before returning, which hides whether a response streams.
     """
+    app = client.app
     scope = {
         "type": "http",
         "asgi": {"version": "3.0"},
@@ -6631,7 +6741,10 @@ def _get_streamed(app, path, on_body):
         "raw_path": path.encode(),
         "root_path": "",
         "query_string": b"",
-        "headers": [(b"host", b"testserver")],
+        "headers": [
+            (b"host", b"testserver"),
+            *((name.lower().encode(), value.encode()) for name, value in client.auth_headers.items()),
+        ],
         "client": ("testclient", 50000),
         "server": ("testserver", 80),
     }
@@ -6653,17 +6766,26 @@ def _get_streamed(app, path, on_body):
     asyncio.run(app(scope, receive, send))
 
 
-def test_get_lean_variants_sends_rows_before_the_last_row_is_read(app_, client, session, setup_router_db):
+def _record_request_sessions(api_sessions):
+    """Return a list that collects each request's database session as its transaction begins."""
+    opened = []
+    event.listen(api_sessions, "after_begin", lambda session, transaction, connection: opened.append(session))
+    return opened
+
+
+def test_get_lean_variants_sends_rows_before_the_last_row_is_read(client, session, api_sessions, setup_router_db):
     score_set, count = _seed_past_one_lean_batch(client, session)
+    request_sessions = _record_request_sessions(api_sessions)
 
     # Each chunk, with whether the query's cursor still had rows to read when the chunk was sent.
     chunks = []
 
     def on_body(body):
-        open_cursors = session.execute(text("SELECT count(*) FROM pg_cursors")).scalar_one()
+        # pg_cursors lists only its own connection's cursors, so ask the request's.
+        open_cursors = request_sessions[-1].execute(text("SELECT count(*) FROM pg_cursors")).scalar_one()
         chunks.append((body, open_cursors > 0))
 
-    _get_streamed(app_, f"/api/v1/score-sets/{score_set['urn']}/variants", on_body)
+    _get_streamed(client, f"/api/v1/score-sets/{score_set['urn']}/variants", on_body)
 
     first_rows, cursor_open = next((body, open_) for body, open_ in chunks if b"variantUrn" in body)
     # The first batch went out while the last row was still unread in the database.
@@ -6681,25 +6803,28 @@ def test_stream_lean_variants_stream_sent_logs_its_duration():
     assert context["stream_duration_ns"] >= 0
 
 
-def test_get_lean_variants_failure_mid_stream_never_closes_the_array(app_, client, session, setup_router_db):
+def test_get_lean_variants_failure_mid_stream_never_closes_the_array(
+    client, session, api_sessions, admin_session, setup_router_db
+):
     score_set, _ = _seed_past_one_lean_batch(client, session)
+    request_sessions = _record_request_sessions(api_sessions)
 
     sent = []
 
     def on_body(body):
         sent.append(body)
         if b"variantUrn" in body and sum(b"variantUrn" in b for b in sent) == 1:
-            # The stream's database connection drops once the first batch is on the wire.
-            stream_pid = session.connection().connection.dbapi_connection.get_backend_pid()
-            with session.get_bind().connect() as other:
-                other.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": stream_pid})
+            # The stream's database connection drops once the first batch is on the wire. Ending another
+            # role's backend takes a superuser.
+            stream_pid = request_sessions[-1].connection().connection.dbapi_connection.get_backend_pid()
+            admin_session.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": stream_pid})
 
     # ConnectionDropped has a handler, so once the response has started Starlette re-raises it as a RuntimeError.
     with (
         patch("mavedb.lib.middleware.errors.send_slack_error") as slack_error,
         pytest.raises(RuntimeError, match="response already started") as raised,
     ):
-        _get_streamed(app_, f"/api/v1/score-sets/{score_set['urn']}/variants", on_body)
+        _get_streamed(client, f"/api/v1/score-sets/{score_set['urn']}/variants", on_body)
 
     assert isinstance(raised.value.__cause__, ConnectionDropped)
     assert isinstance(slack_error.call_args.kwargs["err"], ConnectionDropped)
@@ -6738,7 +6863,7 @@ def test_csv_routes_multi_batch_score_set_sends_every_row_as_the_whole_export(cl
 
 
 def test_get_score_set_scores_csv_multi_batch_score_set_reads_every_row_before_sending(
-    app_, client, session, setup_router_db
+    client, session, setup_router_db
 ):
     score_set, count = _seed_past_one_lean_batch(client, session)
 
@@ -6750,7 +6875,7 @@ def test_get_score_set_scores_csv_multi_batch_score_set_reads_every_row_before_s
         sent.append(body)
         cursor_open_while_sending.append(session.execute(text("SELECT count(*) FROM pg_cursors")).scalar_one() > 0)
 
-    _get_streamed(app_, f"/api/v1/score-sets/{score_set['urn']}/scores", on_body)
+    _get_streamed(client, f"/api/v1/score-sets/{score_set['urn']}/scores", on_body)
 
     assert cursor_open_while_sending
     assert not any(cursor_open_while_sending)
@@ -6758,7 +6883,7 @@ def test_get_score_set_scores_csv_multi_batch_score_set_reads_every_row_before_s
     assert len(rows) == count
 
 
-def test_get_score_set_scores_csv_holds_no_transaction_while_sending(app_, client, session, setup_router_db):
+def test_get_score_set_scores_csv_holds_no_transaction_while_sending(client, session, setup_router_db):
     score_set, count = _seed_past_one_lean_batch(client, session)
 
     # Backends left idle inside a transaction while each chunk was sent: the state that
@@ -6779,7 +6904,7 @@ def test_get_score_set_scores_csv_holds_no_transaction_while_sending(app_, clien
                 ).scalar_one()
             )
 
-    _get_streamed(app_, f"/api/v1/score-sets/{score_set['urn']}/scores", on_body)
+    _get_streamed(client, f"/api/v1/score-sets/{score_set['urn']}/scores", on_body)
 
     assert idle_in_transaction_while_sending
     assert not any(idle_in_transaction_while_sending)
@@ -6787,9 +6912,7 @@ def test_get_score_set_scores_csv_holds_no_transaction_while_sending(app_, clien
     assert [row["accession"] for row in rows] == [f"{score_set['urn']}#{n}" for n in range(1, count + 1)]
 
 
-def test_get_score_set_scores_csv_releases_the_build_slot_before_sending(
-    app_, client, session, setup_router_db, monkeypatch
-):
+def test_get_score_set_scores_csv_releases_the_build_slot_before_sending(client, session, setup_router_db, monkeypatch):
     score_set, _ = _seed_past_one_lean_batch(client, session)
     slots = threading.BoundedSemaphore(1)
     monkeypatch.setattr(build_limiter, "_slots", slots)
@@ -6804,7 +6927,7 @@ def test_get_score_set_scores_csv_releases_the_build_slot_before_sending(
             slots.release()
         slot_free_while_sending.append(free)
 
-    _get_streamed(app_, f"/api/v1/score-sets/{score_set['urn']}/scores", on_body)
+    _get_streamed(client, f"/api/v1/score-sets/{score_set['urn']}/scores", on_body)
 
     assert slot_free_while_sending
     assert all(slot_free_while_sending)
@@ -6902,55 +7025,59 @@ def test_patch_with_invalid_data_on_unreadable_score_set_is_404(session, client,
 
 
 def test_meta_analyses_are_listed_only_to_callers_who_may_read_them(
-    session, data_provider, client, setup_router_db, data_files, anonymous_app_overrides, extra_user_app_overrides
+    owner_client, outsider_client, anonymous_client, session, data_provider, data_files
 ):
     """Anyone may start a meta-analysis of a published score set, so the score set must not name a private
     one to callers who can't read it."""
-    experiment = create_experiment(client)
-    score_set = create_seq_score_set(client, experiment["urn"])
-    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(
+        owner_client, session, data_provider, score_set, data_files / "scores.csv"
+    )
     with patch.object(arq.ArqRedis, "enqueue_job", return_value=None):
-        published = publish_score_set(client, score_set["urn"])
+        published = publish_score_set(owner_client, score_set["urn"])
 
-    with DependencyOverrider(extra_user_app_overrides):
-        meta_analysis = create_seq_score_set(
-            client, None, update={"title": "Private meta-analysis", "metaAnalyzesScoreSetUrns": [published["urn"]]}
-        )
-        assert client.get(f"/api/v1/score-sets/{published['urn']}").json()["metaAnalyzedByScoreSetUrns"] == [
-            meta_analysis["urn"]
-        ]
+    meta_analysis = create_seq_score_set(
+        outsider_client, None, update={"title": "Private meta-analysis", "metaAnalyzesScoreSetUrns": [published["urn"]]}
+    )
+    assert outsider_client.get(f"/api/v1/score-sets/{published['urn']}").json()["metaAnalyzedByScoreSetUrns"] == [
+        meta_analysis["urn"]
+    ]
 
-    assert client.get(f"/api/v1/score-sets/{published['urn']}").json()["metaAnalyzedByScoreSetUrns"] == []
-    with DependencyOverrider(anonymous_app_overrides):
-        assert client.get(f"/api/v1/score-sets/{published['urn']}").json()["metaAnalyzedByScoreSetUrns"] == []
-        experiment_score_sets = client.get(f"/api/v1/experiments/{published['experiment']['urn']}/score-sets").json()
-        assert [ss["metaAnalyzedByScoreSetUrns"] for ss in experiment_score_sets] == [[]]
+    assert owner_client.get(f"/api/v1/score-sets/{published['urn']}").json()["metaAnalyzedByScoreSetUrns"] == []
+    assert anonymous_client.get(f"/api/v1/score-sets/{published['urn']}").json()["metaAnalyzedByScoreSetUrns"] == []
+    experiment_score_sets = anonymous_client.get(
+        f"/api/v1/experiments/{published['experiment']['urn']}/score-sets"
+    ).json()
+    assert [ss["metaAnalyzedByScoreSetUrns"] for ss in experiment_score_sets] == [[]]
 
 
 def test_official_collections_list_only_readable_collections_and_members(
-    session, data_provider, client, setup_router_db, data_files, anonymous_app_overrides
+    owner_client, anonymous_client, session, data_provider, data_files
 ):
     """An official collection badges every member, so a public record's response must not reveal the private
     members it shares a badge with, or a private badge collection at all."""
-    experiment = create_experiment(client)
-    score_set = create_seq_score_set(client, experiment["urn"])
-    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+    experiment = create_experiment(owner_client)
+    score_set = create_seq_score_set(owner_client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(
+        owner_client, session, data_provider, score_set, data_files / "scores.csv"
+    )
     with patch.object(arq.ArqRedis, "enqueue_job", return_value=None):
-        published = publish_score_set(client, score_set["urn"])
+        published = publish_score_set(owner_client, score_set["urn"])
     published_experiment_urn = published["experiment"]["urn"]
-    private_score_set = create_seq_score_set(client, published_experiment_urn)
-    private_experiment = create_experiment(client)
+    private_score_set = create_seq_score_set(owner_client, published_experiment_urn)
+    private_experiment = create_experiment(owner_client)
 
-    public_badge = create_collection(client)
-    private_badge = create_collection(client)
+    public_badge = create_collection(owner_client)
+    private_badge = create_collection(owner_client)
     for collection, private in ((public_badge, False), (private_badge, True)):
         for member in (published, private_score_set):
-            response = client.post(
+            response = owner_client.post(
                 f"/api/v1/collections/{collection['urn']}/score-sets", json={"score_set_urn": member["urn"]}
             )
             assert response.status_code == 200, response.text
         for experiment_urn in (published_experiment_urn, private_experiment["urn"]):
-            response = client.post(
+            response = owner_client.post(
                 f"/api/v1/collections/{collection['urn']}/experiments", json={"experiment_urn": experiment_urn}
             )
             assert response.status_code == 200, response.text
@@ -6966,16 +7093,15 @@ def test_official_collections_list_only_readable_collections_and_members(
         sorted([published["urn"], private_score_set["urn"]]),
         sorted([published_experiment_urn, private_experiment["urn"]]),
     )
-    owner_view = client.get(f"/api/v1/score-sets/{published['urn']}").json()
+    owner_view = owner_client.get(f"/api/v1/score-sets/{published['urn']}").json()
     assert members(owner_view["officialCollections"]) == {
         public_badge["urn"]: everything,
         private_badge["urn"]: everything,
     }
 
-    with DependencyOverrider(anonymous_app_overrides):
-        anonymous_view = client.get(f"/api/v1/score-sets/{published['urn']}").json()
-        experiment_view = client.get(f"/api/v1/experiments/{published_experiment_urn}").json()
-        experiment_list = client.get("/api/v1/experiments/").json()
+    anonymous_view = anonymous_client.get(f"/api/v1/score-sets/{published['urn']}").json()
+    experiment_view = anonymous_client.get(f"/api/v1/experiments/{published_experiment_urn}").json()
+    experiment_list = anonymous_client.get("/api/v1/experiments/").json()
 
     expected = {public_badge["urn"]: ([published["urn"]], [published_experiment_urn])}
     assert members(anonymous_view["officialCollections"]) == expected

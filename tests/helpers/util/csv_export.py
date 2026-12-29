@@ -16,6 +16,7 @@ from mavedb.models.mapping_record import MappingRecord
 from mavedb.models.mapping_record_allele import MappingRecordAllele
 from mavedb.models.projection_group import ProjectionGroup
 from mavedb.models.score_set import ScoreSet
+from mavedb.models.target_accession import TargetAccession
 from mavedb.models.target_gene import TargetGene
 from mavedb.models.variant import Variant
 from tests.helpers.constants import TEST_GNOMAD_VARIANT
@@ -71,7 +72,14 @@ def seed_csv_export_score_set(session, mapped) -> CsvExportScoreSet:
     score_set = mapped.variant.score_set
     score_set.dataset_columns = {"score_columns": ["score", "se"], "count_columns": ["c_0"]}
     session.add(score_set)
-    session.add(TargetGene(name="PTEN", category=TargetCategory.protein_coding, score_set_id=score_set.id))
+    session.add(
+        TargetGene(
+            name="PTEN",
+            category=TargetCategory.protein_coding,
+            score_set_id=score_set.id,
+            target_accession=TargetAccession(accession="NM_000314.8"),
+        )
+    )
     session.commit()
 
     session.execute(

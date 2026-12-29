@@ -172,7 +172,7 @@ def fetch_experiment(
 
     if not item:
         logger.debug(msg="The requested experiment does not exist.", extra=logging_context())
-        raise HTTPException(status_code=404, detail=f"experiment with URN {urn} not found")
+        raise HTTPException(status_code=404, detail=f"experiment with URN '{urn}' not found")
 
     assert_permission(user_data, item, Action.READ)
     return enrich_experiment_with_num_score_sets(item, user_data)
@@ -423,7 +423,7 @@ def update_experiment(
         logger.info(
             msg="Failed to update experiment; The requested experiment does not exist.", extra=logging_context()
         )
-        raise HTTPException(status_code=404, detail=f"experiment with URN {urn} not found")
+        raise HTTPException(status_code=404, detail=f"experiment with URN '{urn}' not found")
 
     assert_permission(user_data, item, Action.UPDATE)
 
@@ -444,7 +444,7 @@ def update_experiment(
         setattr(item, var, value)
 
     try:
-        item.contributors = [
+        contributors = [
             find_or_create_contributor(db, contributor.orcid_id) for contributor in item_update.contributors or []
         ]
     except NonexistentOrcidUserError as e:
@@ -497,10 +497,20 @@ def update_experiment(
     item.modified_by = user_data.user
 
     db.add(item)
+    # A contributor can drop themselves from the experiment, and once that's written RLS hides the experiment
+    # and what it owns from them. Write everything else first, and build their response while they can still
+    # read it (#879).
+    db.flush()
+    item.contributors = contributors
+    save_to_logging_context({"updated_resource": urn})
+
+    if not has_permission(user_data, item, Action.READ).permitted:
+        response = enrich_experiment_with_num_score_sets(item, user_data)
+        db.commit()
+        return response
+
     db.commit()
     db.refresh(item)
-
-    save_to_logging_context({"updated_resource": item.urn})
     return enrich_experiment_with_num_score_sets(item, user_data)
 
 
