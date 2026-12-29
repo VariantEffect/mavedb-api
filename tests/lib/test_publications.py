@@ -93,8 +93,10 @@ def test_fetch_pubmed_article_unknown_pmid_returns_none(requests_mock):
             "text": "<html><body>Service unavailable</body></html>",
             "headers": {"Content-Type": "text/html"},
         },
+        {"text": "<eFetchResult><ERROR>Unable to obtain query</ERROR></eFetchResult>"},
+        {"text": "<html><body><p>Access Denied<br></body></html>"},
     ],
-    ids=["rate_limited", "outage_page"],
+    ids=["rate_limited", "outage_page", "error_document_with_200", "html_page_with_200"],
 )
 def test_fetch_pubmed_article_ncbi_error_raises_service_error(requests_mock, ncbi_error):
     requests_mock.post(PUBMED_EFETCH_URL, **ncbi_error)
@@ -128,6 +130,19 @@ def test_fetch_publication_request_sets_timeout(requests_mock, fetch, identifier
     fetch(identifier)
 
     assert requests_mock.last_request.timeout == PUBLICATION_FETCH_TIMEOUT
+
+
+def test_fetch_pubmed_article_sets_timeout_and_keeps_the_key_out_of_the_url(requests_mock, monkeypatch):
+    """Request errors are logged with their URL, so a key in it would reach the logs."""
+    monkeypatch.setenv("NCBI_API_KEY", "secret-key")
+    mock_pubmed_success(requests_mock, TEST_PUBMED_IDENTIFIER)
+
+    fetch_pubmed_article(TEST_PUBMED_IDENTIFIER)
+
+    request = requests_mock.last_request
+    assert request.timeout == PUBLICATION_FETCH_TIMEOUT
+    assert "secret-key" not in request.url
+    assert "api_key=secret-key" in request.text
 
 
 def test_find_generic_article_drops_candidate_with_malformed_response(session, requests_mock):

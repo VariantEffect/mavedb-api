@@ -4,9 +4,15 @@ import pytest
 
 pytest.importorskip("arq")
 
+import threading
 from unittest.mock import patch
+from urllib.parse import parse_qs
+
+import requests
 
 from mavedb.lib.types.workflow import JobExecutionOutcome
+from mavedb.lib.uniprot.constants import UNIPROT_ID_MAPPING_API_URL
+from mavedb.lib.uniprot.id_mapping import IdMappingJobState
 from mavedb.models.enums.job_pipeline import FailureCategory, JobStatus, PipelineStatus
 from mavedb.models.target_gene import TargetGene
 from mavedb.models.target_sequence import TargetSequence
@@ -16,7 +22,10 @@ from mavedb.worker.jobs.external_services.uniprot import (
 )
 from mavedb.worker.lib.managers.job_manager import JobManager
 from tests.helpers.constants import (
+    TEST_UNIPROT_EMPTY_RESULTS_RESPONSE,
+    TEST_UNIPROT_ERRORED_JOB_STATUS_RESPONSE,
     TEST_UNIPROT_ID_MAPPING_SWISS_PROT_RESPONSE,
+    TEST_UNIPROT_JOB_NOT_FOUND_RESPONSE,
     TEST_UNIPROT_SWISS_PROT_TYPE,
     VALID_NT_ACCESSION,
     VALID_NT_ACCESSION_UNVERSIONED,
@@ -204,6 +213,34 @@ class TestSubmitUniprotMappingJobsForScoreSetUnit:
         # Verify that the job metadata contains no submitted jobs
         session.refresh(sample_submit_uniprot_mapping_jobs_run)
         assert sample_submit_uniprot_mapping_jobs_run.metadata_["submitted_jobs"] == {}
+
+    async def test_submit_uniprot_mapping_jobs_failed_submission_leaves_its_accession_in_the_log_context(
+        self,
+        session,
+        mock_worker_ctx,
+        with_populated_domain_data,
+        with_submit_uniprot_mapping_job,
+        sample_submit_uniprot_mapping_jobs_run,
+        sample_score_set,
+    ):
+        sample_score_set.target_genes[0].post_mapped_metadata = {
+            "protein": {"sequence_accessions": [VALID_NT_ACCESSION]}
+        }
+        session.commit()
+        job_manager = JobManager(
+            db=session, redis=mock_worker_ctx["redis"], job_id=sample_submit_uniprot_mapping_jobs_run.id
+        )
+
+        with (
+            patch(
+                "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.submit_id_mapping",
+                side_effect=requests.exceptions.ReadTimeout(),
+            ),
+            pytest.raises(requests.exceptions.ReadTimeout),
+        ):
+            await submit_uniprot_mapping_jobs_for_score_set(mock_worker_ctx, 1, job_manager)
+
+        assert job_manager.logging_context()["uniprot_submission_accession"] == VALID_NT_ACCESSION_UNVERSIONED
 
     async def test_submit_uniprot_mapping_jobs_raises_dependent_job_not_available(
         self,
@@ -1088,7 +1125,7 @@ class TestPollUniprotMappingJobsForScoreSetUnit:
 
         with patch(
             "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
-            return_value=False,
+            return_value=IdMappingJobState.PENDING,
         ):
             job_result = await poll_uniprot_mapping_jobs_for_score_set(
                 mock_worker_ctx,
@@ -1109,6 +1146,73 @@ class TestPollUniprotMappingJobsForScoreSetUnit:
         session.refresh(sample_score_set)
         assert sample_score_set.target_genes[0].uniprot_id_from_mapped_metadata is None
 
+    async def test_poll_uniprot_mapping_jobs_uniprot_calls_run_off_the_event_loop(
+        self,
+        session,
+        mock_worker_ctx,
+        with_populated_domain_data,
+        with_independent_polling_job_for_submission_run,
+        sample_score_set,
+        sample_polling_job_for_submission_run,
+    ):
+        sample_polling_job_for_submission_run.job_params["mapping_jobs"] = {
+            "1": {"job_id": "job_12345", "accession": VALID_NT_ACCESSION}
+        }
+        session.commit()
+        call_threads = []
+
+        def record_thread(*_):
+            call_threads.append(threading.get_ident())
+            return IdMappingJobState.PENDING
+
+        with patch(
+            "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
+            side_effect=record_thread,
+        ):
+            job_result = await poll_uniprot_mapping_jobs_for_score_set(
+                mock_worker_ctx,
+                1,
+                JobManager(
+                    db=session,
+                    redis=mock_worker_ctx["redis"],
+                    job_id=sample_polling_job_for_submission_run.id,
+                ),
+            )
+
+        assert job_result.status == JobStatus.FAILED
+        assert job_result.data["pending_target_genes"] == ["1"]
+        assert len(call_threads) == 1
+        assert call_threads[0] != threading.get_ident()
+
+    async def test_poll_uniprot_mapping_jobs_failed_poll_leaves_its_own_job_id_in_the_log_context(
+        self,
+        session,
+        mock_worker_ctx,
+        with_populated_domain_data,
+        with_independent_polling_job_for_submission_run,
+        sample_score_set,
+        sample_polling_job_for_submission_run,
+    ):
+        sample_polling_job_for_submission_run.job_params["mapping_jobs"] = {
+            "1": {"job_id": "job_1", "accession": VALID_NT_ACCESSION},
+            "2": {"job_id": "job_2", "accession": VALID_NT_ACCESSION},
+        }
+        session.commit()
+        job_manager = JobManager(
+            db=session, redis=mock_worker_ctx["redis"], job_id=sample_polling_job_for_submission_run.id
+        )
+
+        with (
+            patch(
+                "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
+                side_effect=[IdMappingJobState.PENDING, requests.exceptions.ReadTimeout()],
+            ),
+            pytest.raises(requests.exceptions.ReadTimeout),
+        ):
+            await poll_uniprot_mapping_jobs_for_score_set(mock_worker_ctx, 1, job_manager)
+
+        assert job_manager.logging_context()["uniprot_job_id"] == "job_2"
+
     async def test_poll_uniprot_mapping_jobs_no_results(
         self,
         session,
@@ -1127,7 +1231,7 @@ class TestPollUniprotMappingJobsForScoreSetUnit:
         with (
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
-                return_value=True,
+                return_value=IdMappingJobState.FINISHED,
             ),
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.get_id_mapping_results",
@@ -1171,7 +1275,7 @@ class TestPollUniprotMappingJobsForScoreSetUnit:
         with (
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
-                return_value=True,
+                return_value=IdMappingJobState.FINISHED,
             ),
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.get_id_mapping_results",
@@ -1232,7 +1336,7 @@ class TestPollUniprotMappingJobsForScoreSetUnit:
         with (
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
-                return_value=True,
+                return_value=IdMappingJobState.FINISHED,
             ),
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.get_id_mapping_results",
@@ -1276,7 +1380,7 @@ class TestPollUniprotMappingJobsForScoreSetUnit:
         with (
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
-                return_value=True,
+                return_value=IdMappingJobState.FINISHED,
             ),
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.get_id_mapping_results",
@@ -1329,7 +1433,7 @@ class TestPollUniprotMappingJobsForScoreSetUnit:
         with (
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
-                side_effect=[True, False],
+                side_effect=[IdMappingJobState.FINISHED, IdMappingJobState.PENDING],
             ),
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.get_id_mapping_results",
@@ -1424,7 +1528,7 @@ class TestPollUniprotMappingJobsForScoreSetIntegration:
         with (
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
-                return_value=True,
+                return_value=IdMappingJobState.FINISHED,
             ),
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.get_id_mapping_results",
@@ -1470,7 +1574,7 @@ class TestPollUniprotMappingJobsForScoreSetIntegration:
         with (
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
-                return_value=True,
+                return_value=IdMappingJobState.FINISHED,
             ),
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.get_id_mapping_results",
@@ -1553,7 +1657,7 @@ class TestPollUniprotMappingJobsForScoreSetIntegration:
         with (
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
-                side_effect=[True],
+                side_effect=[IdMappingJobState.FINISHED],
             ),
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.get_id_mapping_results",
@@ -1594,7 +1698,7 @@ class TestPollUniprotMappingJobsForScoreSetIntegration:
 
         with patch(
             "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
-            return_value=False,
+            return_value=IdMappingJobState.PENDING,
         ):
             job_result = await poll_uniprot_mapping_jobs_for_score_set(
                 mock_worker_ctx, sample_polling_job_for_submission_run.id
@@ -1630,7 +1734,7 @@ class TestPollUniprotMappingJobsForScoreSetIntegration:
         with (
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
-                return_value=True,
+                return_value=IdMappingJobState.FINISHED,
             ),
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.get_id_mapping_results",
@@ -1672,7 +1776,7 @@ class TestPollUniprotMappingJobsForScoreSetIntegration:
         with (
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
-                return_value=True,
+                return_value=IdMappingJobState.FINISHED,
             ),
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.get_id_mapping_results",
@@ -1731,7 +1835,7 @@ class TestPollUniprotMappingJobsForScoreSetIntegration:
         with (
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
-                return_value=True,
+                return_value=IdMappingJobState.FINISHED,
             ),
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.get_id_mapping_results",
@@ -1797,6 +1901,137 @@ class TestPollUniprotMappingJobsForScoreSetIntegration:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+class TestPollUniprotMappingJobsResubmission:
+    """How the poll job recovers a UniProt job that can no longer succeed. UniProt is faked at the HTTP level."""
+
+    STATUS_URL = f"{UNIPROT_ID_MAPPING_API_URL}/idmapping/status"
+    RUN_URL = f"{UNIPROT_ID_MAPPING_API_URL}/idmapping/run"
+
+    @pytest.fixture
+    def polling_job(
+        self,
+        session,
+        with_populated_domain_data,
+        with_independent_polling_job_for_submission_run,
+        sample_polling_job_for_submission_run,
+    ):
+        sample_polling_job_for_submission_run.job_params["mapping_jobs"] = {
+            "1": {"job_id": "failed_job", "accession": VALID_NT_ACCESSION}
+        }
+        session.commit()
+        return sample_polling_job_for_submission_run
+
+    @staticmethod
+    def submissions(requests_mock):
+        return [parse_qs(request.text) for request in requests_mock.request_history if request.method == "POST"]
+
+    @pytest.mark.parametrize(
+        "status_code, body, expected_ids",
+        [
+            (400, TEST_UNIPROT_ERRORED_JOB_STATUS_RESPONSE, VALID_NT_ACCESSION),
+            (404, TEST_UNIPROT_JOB_NOT_FOUND_RESPONSE, VALID_NT_ACCESSION),
+            (200, {"jobStatus": "UNRECOGNISED"}, VALID_NT_ACCESSION),
+            (200, TEST_UNIPROT_EMPTY_RESULTS_RESPONSE, f"{VALID_NT_ACCESSION},{VALID_NT_ACCESSION}"),
+        ],
+        ids=["errored", "purged", "unrecognised status", "empty results"],
+    )
+    async def test_poll_uniprot_mapping_jobs_unsuccessful_job_is_resubmitted_and_the_retry_maps_the_gene(
+        self, session, mock_worker_ctx, polling_job, sample_score_set, requests_mock, status_code, body, expected_ids
+    ):
+        requests_mock.get(f"{self.STATUS_URL}/failed_job", status_code=status_code, json=body)
+        requests_mock.post(self.RUN_URL, json={"jobId": "new_job"})
+
+        result = await poll_uniprot_mapping_jobs_for_score_set(mock_worker_ctx, polling_job.id)
+
+        assert result.status == JobStatus.FAILED
+        assert result.failure_category == FailureCategory.SERVICE_UNAVAILABLE
+        assert result.data == {"pending_target_genes": ["1"]}
+        assert self.submissions(requests_mock) == [
+            {"from": ["RefSeq_Nucleotide"], "to": ["UniProtKB"], "ids": [expected_ids]}
+        ]
+
+        # Rolling back discards anything uncommitted, so what is left is what the retry will read.
+        session.rollback()
+        session.refresh(polling_job)
+        assert polling_job.status == JobStatus.PENDING
+        assert polling_job.job_params["mapping_jobs"] == {"1": {"job_id": "new_job", "accession": VALID_NT_ACCESSION}}
+
+        results_url = f"{UNIPROT_ID_MAPPING_API_URL}/idmapping/uniprotkb/results/new_job"
+        requests_mock.reset_mock()
+        requests_mock.get(f"{self.STATUS_URL}/new_job", json=TEST_UNIPROT_ID_MAPPING_SWISS_PROT_RESPONSE)
+        requests_mock.get(f"{UNIPROT_ID_MAPPING_API_URL}/idmapping/details/new_job", json={"redirectURL": results_url})
+        requests_mock.get(results_url, json=TEST_UNIPROT_ID_MAPPING_SWISS_PROT_RESPONSE)
+
+        retry_result = await poll_uniprot_mapping_jobs_for_score_set(mock_worker_ctx, polling_job.id)
+
+        assert retry_result.status == JobStatus.SUCCEEDED
+        assert requests_mock.request_history[0].url == f"{self.STATUS_URL}/new_job"
+        assert self.submissions(requests_mock) == []
+        session.refresh(sample_score_set)
+        assert sample_score_set.target_genes[0].uniprot_id_from_mapped_metadata == VALID_UNIPROT_ACCESSION
+
+    @pytest.mark.parametrize(
+        "status_code, body, expected_reason",
+        [
+            (400, TEST_UNIPROT_ERRORED_JOB_STATUS_RESPONSE, "UniProt mapping job errored"),
+            (200, TEST_UNIPROT_EMPTY_RESULTS_RESPONSE, "UniProt mapping job returned an empty result"),
+        ],
+        ids=["errored", "empty results"],
+    )
+    async def test_poll_uniprot_mapping_jobs_unsuccessful_on_the_last_attempt_reports_uniprots_failure(
+        self, session, mock_worker_ctx, polling_job, requests_mock, status_code, body, expected_reason
+    ):
+        polling_job.retry_count = polling_job.max_retries
+        session.commit()
+        requests_mock.get(f"{self.STATUS_URL}/failed_job", status_code=status_code, json=body)
+        requests_mock.post(self.RUN_URL, json={"jobId": "failed_job"})
+
+        result = await poll_uniprot_mapping_jobs_for_score_set(mock_worker_ctx, polling_job.id)
+
+        assert result.status == JobStatus.FAILED
+        assert result.exception is None
+        assert len(self.submissions(requests_mock)) == 1
+        session.refresh(polling_job)
+        assert polling_job.status == JobStatus.FAILED
+        assert expected_reason in polling_job.error_message
+
+    async def test_poll_uniprot_mapping_jobs_resubmission_without_a_job_id_keeps_the_old_job(
+        self, session, mock_worker_ctx, polling_job, requests_mock
+    ):
+        requests_mock.get(
+            f"{self.STATUS_URL}/failed_job", status_code=400, json=TEST_UNIPROT_ERRORED_JOB_STATUS_RESPONSE
+        )
+        requests_mock.post(self.RUN_URL, json={})
+
+        result = await poll_uniprot_mapping_jobs_for_score_set(mock_worker_ctx, polling_job.id)
+
+        assert result.data == {"pending_target_genes": ["1"]}
+        session.refresh(polling_job)
+        assert polling_job.status == JobStatus.PENDING
+        assert polling_job.job_params["mapping_jobs"]["1"]["job_id"] == "failed_job"
+
+    async def test_poll_uniprot_mapping_jobs_genuine_no_match_is_neither_retried_nor_resubmitted(
+        self, session, mock_worker_ctx, polling_job, requests_mock
+    ):
+        no_match = {"results": [], "failedIds": [VALID_NT_ACCESSION]}
+        results_url = f"{UNIPROT_ID_MAPPING_API_URL}/idmapping/uniprotkb/results/failed_job"
+        requests_mock.get(f"{self.STATUS_URL}/failed_job", json=no_match)
+        requests_mock.get(
+            f"{UNIPROT_ID_MAPPING_API_URL}/idmapping/details/failed_job", json={"redirectURL": results_url}
+        )
+        requests_mock.get(results_url, json=no_match)
+
+        result = await poll_uniprot_mapping_jobs_for_score_set(mock_worker_ctx, polling_job.id)
+
+        assert result.failure_category == FailureCategory.DATA_ERROR
+        assert result.data["failed_genes"] == {"1": f"no_results:{VALID_NT_ACCESSION}"}
+        assert self.submissions(requests_mock) == []
+        session.refresh(polling_job)
+        assert polling_job.status == JobStatus.FAILED
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 class TestPollUniprotMappingJobsForScoreSetArqContext:
     """Integration tests for poll_uniprot_mapping_jobs_for_score_set function with ARQ context."""
 
@@ -1825,7 +2060,7 @@ class TestPollUniprotMappingJobsForScoreSetArqContext:
         with (
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
-                return_value=True,
+                return_value=IdMappingJobState.FINISHED,
             ),
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.get_id_mapping_results",
@@ -1871,7 +2106,7 @@ class TestPollUniprotMappingJobsForScoreSetArqContext:
         with (
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.check_id_mapping_results_ready",
-                return_value=True,
+                return_value=IdMappingJobState.FINISHED,
             ),
             patch(
                 "mavedb.worker.jobs.external_services.uniprot.UniProtIDMappingAPI.get_id_mapping_results",

@@ -10,9 +10,8 @@ import os
 import re
 from typing import Any, Optional, Union
 
-import eutils  # type: ignore
 import requests
-from eutils import EutilsNCBIError, EutilsRequestError  # type: ignore
+from eutils import EutilsError  # type: ignore
 from eutils._internal.xmlfacades.pubmedarticle import PubmedArticle  # type: ignore
 from eutils._internal.xmlfacades.pubmedarticleset import PubmedArticleSet  # type: ignore
 from idutils import is_doi
@@ -23,8 +22,10 @@ from mavedb.lib.validation.publication import validate_db_name
 
 logger = logging.getLogger(__name__)
 
-# Seconds to wait for Crossref or bioRxiv/medRxiv. eutils, which fetches from PubMed, takes no timeout.
+# Seconds to wait for PubMed, Crossref or bioRxiv/medRxiv.
 PUBLICATION_FETCH_TIMEOUT = 10
+
+PUBMED_EFETCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 
 
 def _publication_service_error(database: str, exc: Exception) -> PublicationServiceError:
@@ -735,17 +736,23 @@ def fetch_pubmed_article(identifier: str) -> Optional[PubmedArticle]:
 
     :raises PublicationServiceError: PubMed couldn't be reached, or answered with an error.
     """
-    fetch = eutils.QueryService(api_key=os.getenv("NCBI_API_KEY"))
+    # eutils only parses the response: its client takes no timeout. The key goes in the body because a request error's
+    # message, which is logged, includes the URL.
+    query = {"db": "pubmed", "id": identifier, "retmode": "xml", "tool": "mavedb"}
+    if api_key := os.getenv("NCBI_API_KEY"):
+        query["api_key"] = api_key
+
     try:
-        fetched_articles = list(PubmedArticleSet(fetch.efetch({"db": "pubmed", "id": identifier})))
+        response = requests.post(PUBMED_EFETCH_URL, data=query, timeout=PUBLICATION_FETCH_TIMEOUT)
+        response.raise_for_status()
+        fetched_articles = list(PubmedArticleSet(response.content))
         assert len(fetched_articles) < 2
 
     except AssertionError as exc:
         raise AmbiguousIdentifierError(f"Fetched more than 1 PubMed article associated with PMID {identifier}") from exc
     # NCBI answers an unknown PMID with an empty article set, not an error, so any error here means PubMed failed:
-    # eutils raises EutilsRequestError for a JSON error body such as a rate limit, and EutilsNCBIError for one it
-    # can't parse, such as an outage page.
-    except (EutilsRequestError, EutilsNCBIError, requests.exceptions.RequestException) as exc:
+    # it can also answer 200 with an error document (EutilsError) or a page that isn't XML (SyntaxError).
+    except (requests.exceptions.RequestException, EutilsError, SyntaxError) as exc:
         raise _publication_service_error("PubMed", exc) from exc
 
     if fetched_articles:

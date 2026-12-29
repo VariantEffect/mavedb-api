@@ -16,6 +16,7 @@ from biocommons.seqrepo import SeqRepo
 from ga4gh.vrs.dataproxy import SeqRepoDataProxy
 from httpx import AsyncClient
 from sqlalchemy import Column, Float, Integer, MetaData, String, Table, select
+from sqlalchemy.pool import StaticPool
 
 from mavedb import deps
 from mavedb.db import rls_startup
@@ -474,7 +475,9 @@ async def async_client(app_, session):
 @pytest.fixture
 def athena_engine():
     """Create and yield a SQLAlchemy engine connected to a mock Athena database."""
-    engine = create_engine("sqlite:///:memory:")
+    # The gnomAD job queries Athena from an executor thread, and an in-memory SQLite database belongs to one
+    # connection, so every thread shares that connection.
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     metadata = MetaData()
 
     my_table = Table(

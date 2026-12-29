@@ -7,6 +7,7 @@ from biocommons.seqrepo import SeqRepo
 from cdot.hgvs.dataproviders import ChainedSeqFetcher, FastaSeqFetcher, RESTDataProvider, SeqFetcher
 from ga4gh.vrs.dataproxy import SeqRepoDataProxy
 
+from mavedb.lib.exceptions import CdotServiceError
 from mavedb.lib.mapping import VRSMap
 
 if TYPE_CHECKING:
@@ -36,12 +37,15 @@ class StrictRESTDataProvider(RESTDataProvider):
     """
 
     def _get_from_url(self, url: str) -> Optional[dict]:
-        response = requests.get(url, timeout=CDOT_REQUEST_TIMEOUT)
-        if response.status_code == 404:
-            return None
+        try:
+            response = requests.get(url, timeout=CDOT_REQUEST_TIMEOUT)
+            if response.status_code == 404:
+                return None
 
-        response.raise_for_status()
-        return response.json()
+            response.raise_for_status()
+            return response.json()
+        except requests.exceptions.RequestException as exc:
+            raise CdotServiceError("cdot-rest could not answer the lookup") from exc
 
 
 def seqfetcher() -> ChainedSeqFetcher:

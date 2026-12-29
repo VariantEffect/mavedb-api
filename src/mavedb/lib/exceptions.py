@@ -184,6 +184,12 @@ class NonexistentMappingReferenceError(ValueError):
     pass
 
 
+class MappingBudgetExceededError(TimeoutError):
+    """Raised when the mapping service doesn't return within a score set's time budget"""
+
+    pass
+
+
 class MappingEnqueueError(ValueError):
     """Raised when a mapping job fails to be enqueued despite appearing as if it should have been"""
 
@@ -240,6 +246,18 @@ class NCBITaxonomyNotFoundError(Exception):
 
 class EmptyTaxonomySearchError(ValueError):
     """Raised when an NCBI Taxonomy search is given no search text."""
+
+    pass
+
+
+class CdotServiceError(Exception):
+    """Raised when cdot-rest cannot answer a transcript or gene lookup."""
+
+    pass
+
+
+class UTAServiceError(Exception):
+    """Raised when the UTA transcript database cannot provide its gene names."""
 
     pass
 

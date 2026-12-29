@@ -10,8 +10,10 @@ cdot = pytest.importorskip("cdot")
 fastapi = pytest.importorskip("fastapi")
 hgvs = pytest.importorskip("hgvs")
 
-from hgvs.dataproviders import uta
+import psycopg2
 
+from mavedb.data_providers.services import StrictRESTDataProvider
+from mavedb.deps import hgvs_data_provider
 from tests.helpers.constants import TEST_NT_CDOT_TRANSCRIPT, VALID_GENE, VALID_NT_ACCESSION
 
 VALID_MAJOR_ASSEMBLY = "GRCh38"
@@ -103,9 +105,10 @@ def test_hgvs_accessions_invalid(client, setup_router_db):
 
 
 def test_list_genes_returns_the_gene_names_uta_lists(client, setup_router_db):
-    # connect() opens a real connection to the public UTA database, so stand in for it and not only its query.
-    with patch.object(uta, "connect") as mock_connect:
-        mock_connect.return_value._fetchall.return_value = (("BRCA1",), ("TP53",), (VALID_GENE,))
+    # The gene list comes from the public UTA database, so stand in for the connection and not only its query.
+    with patch.object(psycopg2, "connect") as mock_connect:
+        cursor = mock_connect.return_value.cursor.return_value.__enter__.return_value
+        cursor.fetchall.return_value = [("BRCA1",), ("TP53",), (VALID_GENE,)]
 
         response = client.get("/api/v1/hgvs/genes")
         assert response.status_code == 200
@@ -223,3 +226,26 @@ def test_hgvs_transcript_protein_invalid(client, setup_router_db):
 
         assert m.called
         assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    "method,path,body",
+    [
+        ("POST", "validate", {"variant": VALID_VARIANT}),
+        ("GET", f"genes/{VALID_GENE}", None),
+        ("GET", f"gene/{VALID_GENE}", None),
+        ("GET", VALID_TRANSCRIPT, None),
+        ("GET", f"protein/{VALID_TRANSCRIPT}", None),
+    ],
+    ids=["validate", "gene_info", "gene_transcripts", "transcript_info", "protein"],
+)
+def test_hgvs_lookup_cdot_down_returns_503(app_, client, setup_router_db, method, path, body):
+    # The shared data provider is cdot's own client, which reports an outage as missing data.
+    provider = StrictRESTDataProvider(url="http://cdot.test")
+    app_.dependency_overrides[hgvs_data_provider] = lambda: provider
+
+    with requests_mock.mock() as m, patch("mavedb.lib.slack.send_slack_message"):
+        m.get(requests_mock.ANY, status_code=502)
+        response = client.request(method, f"/api/v1/hgvs/{path}", json=body)
+
+    assert response.status_code == 503
