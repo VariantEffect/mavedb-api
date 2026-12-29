@@ -49,6 +49,12 @@ services:
     <<: *worker
     command: bash -c "arq src.mavedb.worker.FastLaneWorkerSettings"
 
+  # Runs only map_variants_for_score_set (the mapping-lane queue), one job at a time, as in production. Nothing
+  # else reads that queue, so without this service mapping jobs stay queued.
+  mapping-worker:
+    <<: *worker
+    command: bash -c "arq src.mavedb.worker.MappingLaneWorkerSettings"
+
   db:
     image: postgres:15
     env_file:
