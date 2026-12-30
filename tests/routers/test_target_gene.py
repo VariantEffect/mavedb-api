@@ -13,7 +13,7 @@ from tests.helpers.constants import TEST_MINIMAL_SEQ_SCORESET, TEST_USER
 from tests.helpers.dependency_overrider import DependencyOverrider
 from tests.helpers.util.contributor import add_contributor
 from tests.helpers.util.experiment import create_experiment
-from tests.helpers.util.score_set import create_seq_score_set, publish_score_set
+from tests.helpers.util.score_set import create_seq_score_set, publish_score_set, supersede_score_set
 from tests.helpers.util.user import change_ownership
 from tests.helpers.util.variant import mock_worker_variant_insertion
 
@@ -75,6 +75,53 @@ def test_search_private_target_genes_match_on_other_user(session, data_provider,
     response = client.post("/api/v1/target-genes/search", json=search_payload)
     assert response.status_code == 200
     assert len(response.json()) == 0
+
+
+@pytest.mark.parametrize("route", ["list", "search"])
+def test_private_target_genes_superseded_by_a_private_draft_are_withheld(
+    session, data_provider, client, setup_router_db, data_files, anonymous_app_overrides, route
+):
+    experiment = create_experiment(client, {"title": "Experiment 1"})
+    first_draft = create_seq_score_set(client, experiment["urn"])
+    second_draft = create_seq_score_set(client, experiment["urn"])
+    supersede_score_set(session, first_draft["urn"], second_draft["urn"])
+
+    def score_set_urns():
+        if route == "list":
+            response = client.get("/api/v1/target-genes")
+        else:
+            response = client.post("/api/v1/target-genes/search", json={"text": "TEST1"})
+        assert response.status_code == 200
+        return [target_gene["scoreSetUrn"] for target_gene in response.json()]
+
+    assert set(score_set_urns()) == {first_draft["urn"], second_draft["urn"]}
+    with DependencyOverrider(anonymous_app_overrides):
+        assert score_set_urns() == []
+
+
+@pytest.mark.parametrize("route", ["target-genes/search", "me/target-genes/search"])
+def test_target_genes_stay_listed_until_replacement_is_published(
+    session, data_provider, client, setup_router_db, data_files, route
+):
+    experiment = create_experiment(client, {"title": "Experiment 1"})
+    score_set = create_seq_score_set(client, experiment["urn"])
+    score_set = mock_worker_variant_insertion(client, session, data_provider, score_set, data_files / "scores.csv")
+    with patch.object(arq.ArqRedis, "enqueue_job", return_value=None):
+        published = publish_score_set(client, score_set["urn"])
+    replacement = create_seq_score_set(
+        client, published["experiment"]["urn"], {"supersededScoreSetUrn": published["urn"]}
+    )
+    replacement = mock_worker_variant_insertion(client, session, data_provider, replacement, data_files / "scores.csv")
+
+    def score_set_urns():
+        response = client.post(f"/api/v1/{route}", json={"text": "TEST1"})
+        assert response.status_code == 200
+        return {target_gene["scoreSetUrn"] for target_gene in response.json()}
+
+    assert score_set_urns() == {published["urn"], replacement["urn"]}
+    with patch.object(arq.ArqRedis, "enqueue_job", return_value=None):
+        published_replacement = publish_score_set(client, replacement["urn"])
+    assert score_set_urns() == {published_replacement["urn"]}
 
 
 def test_search_public_target_genes_match_on_other_user(session, data_provider, client, setup_router_db, data_files):

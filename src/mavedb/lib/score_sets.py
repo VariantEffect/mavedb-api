@@ -1,8 +1,7 @@
 import logging
 from collections import Counter, defaultdict
 from datetime import datetime
-from operator import attrgetter
-from typing import TYPE_CHECKING, BinaryIO, Iterable, Optional, Sequence
+from typing import BinaryIO, Iterable, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -22,6 +21,7 @@ from mavedb.lib.mave.constants import (
 )
 from mavedb.lib.mave.utils import is_csv_null
 from mavedb.lib.permissions import Action, has_permission
+from mavedb.lib.permissions.score_set import ScoreSetViewer
 from mavedb.lib.publications import publication_author_name_contains
 from mavedb.lib.types.authentication import UserData
 from mavedb.lib.validation.constants.general import null_values_list
@@ -48,9 +48,6 @@ from mavedb.models.taxonomy import Taxonomy
 from mavedb.models.user import User
 from mavedb.models.variant import Variant
 from mavedb.view_models.search import ControlledKeywordFilterOption, ScoreSetsSearch
-
-if TYPE_CHECKING:
-    from mavedb.lib.permissions import Action
 
 VariantData = dict[str, Optional[dict[str, dict]]]
 
@@ -387,33 +384,6 @@ def fetch_score_set_search_filter_options(
     }
 
 
-def fetch_superseding_score_set_in_search_result(
-    score_sets: list[ScoreSet], requesting_user: Optional["UserData"], search: ScoreSetsSearch
-) -> list[ScoreSet]:
-    """
-    Remove superseded score set from search results.
-    Check whether all of the score set are correct versions.
-    """
-    from mavedb.lib.permissions import Action
-
-    if search.published:
-        filtered_score_sets_tail = [
-            find_publish_or_private_superseded_score_set_tail(score_set, Action.READ, requesting_user, search.published)
-            for score_set in score_sets
-        ]
-    else:
-        filtered_score_sets_tail = [
-            find_superseded_score_set_tail(score_set, Action.READ, requesting_user) for score_set in score_sets
-        ]
-    # Remove None item.
-    filtered_score_sets = [score_set for score_set in filtered_score_sets_tail if score_set is not None]
-    if filtered_score_sets:
-        final_score_sets = sorted(set(filtered_score_sets), key=attrgetter("urn"))
-    else:
-        final_score_sets = []
-    return final_score_sets
-
-
 def find_meta_analyses_for_experiment_sets(db: Session, urns: list[str]) -> list[ScoreSet]:
     """
     Find all score sets that are meta-analyses for score sets from a specified collection of experiment sets.
@@ -474,61 +444,20 @@ def readable_score_set_urns(user_data: Optional[UserData], score_sets: Iterable[
     }
 
 
-def find_superseded_score_set_tail(
-    score_set: ScoreSet, action: Optional["Action"] = None, user_data: Optional["UserData"] = None
-) -> Optional[ScoreSet]:
-    while score_set.superseding_score_set is not None:
-        next_score_set_in_chain = score_set.superseding_score_set
+def is_listable(score_set: ScoreSet, viewer: ScoreSetViewer) -> bool:
+    """Whether a listing should show this score set: the caller can read it and it has no published replacement.
 
-        # If we were given a permission to check and the next score set in the chain does not have that permission,
-        # pretend like we have reached the end of the chain. Otherwise, continue to the next score set.
-        if action is not None and not has_permission(user_data, next_score_set_in_chain, action).permitted:
-            return score_set
+    A listing asks this of every score set it holds, so each replaced version is dropped by its own link and there's
+    no need to walk the supersession chain. Finding the newest version from an older one does take a walk.
 
-        score_set = next_score_set_in_chain
-
-    # Handle unpublished superseding score set case.
-    # The score set has a published superseded score set but has not superseding score set.
-    if action is not None and not has_permission(user_data, score_set, action).permitted:
-        while score_set.superseded_score_set is not None:
-            next_score_set_in_chain = score_set.superseded_score_set
-            if has_permission(user_data, next_score_set_in_chain, action).permitted:
-                return next_score_set_in_chain
-            else:
-                score_set = next_score_set_in_chain
-        return None
-
-    return score_set
+    A draft replacement is listed beside the version it would replace, for the callers who can read it.
+    """
+    return viewer.may_read(score_set) and not score_set.has_published_replacement
 
 
-def find_publish_or_private_superseded_score_set_tail(
-    score_set: ScoreSet, action: Optional["Action"] = None, user_data: Optional["UserData"] = None, publish: bool = True
-) -> Optional[ScoreSet]:
-    from mavedb.lib.permissions import has_permission
-
-    if publish:
-        while score_set.superseding_score_set is not None:
-            next_score_set_in_chain = score_set.superseding_score_set
-            # Find the final published one.
-            if (
-                action is not None
-                and has_permission(user_data, score_set, action).permitted
-                and next_score_set_in_chain.published_date is None
-            ):
-                return score_set
-            score_set = next_score_set_in_chain
-    else:
-        # Unpublished score set should not be superseded.
-        # It should not have superseding score set, but possible have superseded score set.
-        if (
-            action is not None
-            and score_set.published_date is None
-            and has_permission(user_data, score_set, action).permitted
-        ):
-            return score_set
-        else:
-            return None
-    return score_set
+def listable_score_sets(score_sets: Iterable[ScoreSet], viewer: ScoreSetViewer) -> list[ScoreSet]:
+    """The score sets that a listing should show this caller (see :func:`is_listable`)."""
+    return [score_set for score_set in score_sets if is_listable(score_set, viewer)]
 
 
 def get_annotatable_variants(

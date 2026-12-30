@@ -51,7 +51,12 @@ from tests.helpers.util.score_calibration import (
     create_test_score_calibration_in_score_set_via_client,
     publish_test_score_calibration_via_client,
 )
-from tests.helpers.util.score_set import create_seq_score_set, create_seq_score_set_with_variants, publish_score_set
+from tests.helpers.util.score_set import (
+    create_seq_score_set,
+    create_seq_score_set_with_variants,
+    publish_score_set,
+    supersede_score_set,
+)
 from tests.helpers.util.user import change_ownership
 from tests.helpers.util.variant import mock_worker_variant_insertion
 
@@ -1619,7 +1624,7 @@ def test_users_get_two_score_sets_from_own_experiment_with_a_private_and_a_publi
     assert score_set_2["urn"] in response_data["scoreSetUrns"]
 
 
-def test_users_get_one_score_set_from_own_experiment_with_a_superseding_score_sets(
+def test_users_get_both_score_sets_from_own_experiment_with_an_unpublished_superseding_score_set(
     session, data_provider, client, setup_router_db, data_files
 ):
     experiment = create_experiment(client)
@@ -1638,10 +1643,63 @@ def test_users_get_one_score_set_from_own_experiment_with_a_superseding_score_se
     response = client.get(f"/api/v1/experiments/{superseding_score_set['experiment']['urn']}")
     assert response.status_code == 200
     response_data = response.json()
-    # Only the superseding score set in experiment's score set list.
-    assert response_data["numScoreSets"] == 1
-    assert superseding_score_set["urn"] in response_data["scoreSetUrns"]
-    assert pub_score_set["urn"] not in response_data["scoreSetUrns"]
+    # A draft doesn't replace the published score set until it's published itself, even for its owner.
+    assert response_data["numScoreSets"] == 2
+    assert set(response_data["scoreSetUrns"]) == {pub_score_set["urn"], superseding_score_set["urn"]}
+
+
+def test_experiment_withholds_private_drafts_superseded_by_private_drafts(
+    session, data_provider, client, setup_router_db, data_files
+):
+    experiment = _publish_experiment(session, data_provider, client, data_files)
+    first_draft = create_seq_score_set(client, experiment["urn"])
+    second_draft = create_seq_score_set(client, experiment["urn"])
+    supersede_score_set(session, first_draft["urn"], second_draft["urn"])
+    published_urns = {
+        score_set.urn for score_set in session.scalars(select(ScoreSetDbModel)) if score_set.published_date is not None
+    }
+
+    def listed_urns():
+        response = client.get(f"/api/v1/experiments/{experiment['urn']}")
+        assert response.status_code == 200
+        score_sets = client.get(f"/api/v1/experiments/{experiment['urn']}/score-sets")
+        assert score_sets.status_code == 200
+        assert response.json()["numScoreSets"] == len(response.json()["scoreSetUrns"])
+        assert {score_set["urn"] for score_set in score_sets.json()} == set(response.json()["scoreSetUrns"])
+        return set(response.json()["scoreSetUrns"])
+
+    assert listed_urns() == published_urns | {first_draft["urn"], second_draft["urn"]}
+    for draft in (first_draft, second_draft):
+        change_ownership(session, draft["urn"], ScoreSetDbModel)
+    assert listed_urns() == published_urns
+
+
+def test_experiment_does_not_list_successor_in_another_experiment(
+    session, data_provider, client, setup_router_db, data_files
+):
+    experiment = _publish_experiment(session, data_provider, client, data_files)
+    published_urn = session.scalars(select(ScoreSetDbModel.urn)).one()
+    other_experiment = create_experiment(client)
+    successor = create_seq_score_set(client, other_experiment["urn"], {"supersededScoreSetUrn": published_urn})
+
+    def listed_urns(experiment_urn):
+        response = client.get(f"/api/v1/experiments/{experiment_urn}")
+        assert response.status_code == 200
+        return response.json()["scoreSetUrns"]
+
+    # While the successor is a draft, the published score set stays listed, and the draft only under its own experiment.
+    assert listed_urns(experiment["urn"]) == [published_urn]
+    assert listed_urns(other_experiment["urn"]) == [successor["urn"]]
+    response = client.get(f"/api/v1/experiments/{experiment['urn']}/score-sets")
+    assert response.status_code == 200
+    assert [score_set["urn"] for score_set in response.json()] == [published_urn]
+
+    successor_db = session.scalars(select(ScoreSetDbModel).where(ScoreSetDbModel.urn == successor["urn"])).one()
+    successor_db.private = False
+    successor_db.published_date = date.today()
+    session.commit()
+    assert listed_urns(experiment["urn"]) == []
+    assert listed_urns(other_experiment["urn"]) == [successor["urn"]]
 
 
 def _publish_experiment(session, data_provider, client, data_files, update=None):
@@ -1918,8 +1976,10 @@ def test_owner_searches_score_sets_with_unpublished_superseding_score_sets_for_e
     experiment_urn = published_score_set["experiment"]["urn"]
     response = client.get(f"/api/v1/experiments/{experiment_urn}/score-sets")
     assert response.status_code == 200
-    assert len(response.json()) == 1
-    assert response.json()[0]["urn"] == superseding_score_set["urn"]
+    assert {score_set["urn"] for score_set in response.json()} == {
+        published_score_set["urn"],
+        superseding_score_set["urn"],
+    }
 
 
 def test_non_owner_searches_score_sets_with_unpublished_superseding_score_sets_for_experiments(

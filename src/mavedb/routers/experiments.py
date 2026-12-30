@@ -21,8 +21,9 @@ from mavedb.lib.logging.logged_route import LoggedRoute
 from mavedb.lib.permissions import Action, assert_permission, has_permission
 from mavedb.lib.permissions.principal import Principal
 from mavedb.lib.permissions.score_calibration import ScoreCalibrationViewer
+from mavedb.lib.permissions.score_set import ScoreSetViewer
 from mavedb.lib.publications import ensure_publication_keys, record_publication_citations
-from mavedb.lib.score_sets import find_superseded_score_set_tail, readable_score_set_urns
+from mavedb.lib.score_sets import listable_score_sets, readable_score_set_urns
 from mavedb.lib.types.authentication import UserData
 from mavedb.lib.utils import distinct_identifiers
 from mavedb.lib.validation.exceptions import ValidationError
@@ -34,7 +35,6 @@ from mavedb.models.experiment_controlled_keyword import ExperimentControlledKeyw
 from mavedb.models.experiment_publication_identifier import ExperimentPublicationIdentifierAssociation
 from mavedb.models.experiment_set import ExperimentSet
 from mavedb.models.raw_read_identifier import ExperimentRawReadIdentifier
-from mavedb.models.score_set import ScoreSet
 from mavedb.routers.shared import (
     ACCESS_CONTROL_ERROR_RESPONSES,
     GATEWAY_ERROR_RESPONSES,
@@ -205,24 +205,7 @@ def get_experiment_score_sets(
 
     assert_permission(user_data, experiment, Action.READ)
 
-    score_set_result = (
-        db.query(ScoreSet)
-        .filter(ScoreSet.experiment_id == experiment.id)
-        .filter(~ScoreSet.superseding_score_set.has())
-        .all()
-    )
-
-    # Multiple chain heads can resolve to the same visible ancestor via find_superseded_score_set_tail
-    # (e.g. when several private superseding score sets all trace back to the same published score set).
-    # Deduplicate by ID to avoid returning the same score set more than once.
-    seen_ids: set[int] = set()
-    filtered_score_sets: list[ScoreSet] = []
-    for ss in score_set_result:
-        tail = find_superseded_score_set_tail(ss, Action.READ, user_data)
-        tail_id = tail.id if tail is not None else None
-        if tail is not None and tail_id is not None and tail_id not in seen_ids:
-            seen_ids.add(tail_id)
-            filtered_score_sets.append(tail)
+    filtered_score_sets = listable_score_sets(experiment.score_sets, principal.viewer_for(ScoreSetViewer))
 
     if not filtered_score_sets:
         save_to_logging_context({"associated_resources": []})
@@ -231,7 +214,7 @@ def get_experiment_score_sets(
         raise HTTPException(status_code=404, detail="no associated score sets")
 
     filtered_score_sets.sort(key=attrgetter("urn"))
-    save_to_logging_context({"associated_resources": [item.urn for item in score_set_result]})
+    save_to_logging_context({"associated_resources": [item.urn for item in filtered_score_sets]})
     # A calibration's READ rule is stricter than its score set's, so a published score set can carry
     # calibrations this caller may not see. Filtered on the serialized view rather than by reassigning
     # ScoreSet.score_calibrations, whose delete-orphan cascade would mark the withheld rows for deletion.
@@ -241,9 +224,8 @@ def get_experiment_score_sets(
     for fs in filtered_score_sets:
         enriched_experiment = enrich_experiment_with_num_score_sets(fs.experiment, user_data)
         visible_calibration_ids = {calibration.id for calibration in viewer.visible(fs.score_calibrations)}
-        # A superseded score set reaches this list *because* its successor failed the caller's READ check
-        # (see find_superseded_score_set_tail), so serializing that successor's urn and title would name
-        # the very score set the caller was found not to be entitled to.
+        # A superseded score set reaches this list only while its successor is a draft (see
+        # lib.score_sets.is_listable), so name that successor only to callers who may read it.
         # TODO(#808): this duplicates score_sets._score_set_response; the two have already drifted once.
         superseding_is_visible = fs.superseding_score_set is not None and (
             has_permission(user_data, fs.superseding_score_set, Action.READ).permitted

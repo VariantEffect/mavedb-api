@@ -86,6 +86,14 @@ def create_multi_target_score_set(
     return response_data
 
 
+def supersede_score_set(db, superseded_urn: str, superseding_urn: str) -> None:
+    """Link two score sets directly. The API refuses to supersede a private score set, but older records do."""
+    superseded = db.scalars(select(ScoreSetDbModel).where(ScoreSetDbModel.urn == superseded_urn)).one()
+    superseding = db.scalars(select(ScoreSetDbModel).where(ScoreSetDbModel.urn == superseding_urn)).one()
+    superseding.superseded_score_set_id = superseded.id
+    db.commit()
+
+
 def create_seq_score_set_with_mapped_variants(
     client,
     db,
