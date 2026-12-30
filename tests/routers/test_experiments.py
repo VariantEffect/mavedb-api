@@ -4,6 +4,7 @@ import re
 from copy import deepcopy
 from datetime import date
 from unittest.mock import patch
+from uuid import uuid4
 
 import jsonschema
 import pytest
@@ -17,11 +18,18 @@ fastapi = pytest.importorskip("fastapi")
 
 from mavedb.lib.exceptions import NonexistentOrcidUserError
 from mavedb.lib.validation.urn_re import MAVEDB_TMP_URN_RE
+from mavedb.models.contributor import Contributor
+from mavedb.models.controlled_keyword import ControlledKeyword
+from mavedb.models.doi_identifier import ExperimentDoiIdentifier
 from mavedb.models.experiment import Experiment as ExperimentDbModel
+from mavedb.models.experiment_controlled_keyword import ExperimentControlledKeywordAssociation
+from mavedb.models.experiment_publication_identifier import ExperimentPublicationIdentifierAssociation
 from mavedb.models.experiment_set import ExperimentSet as ExperimentSetDbModel
+from mavedb.models.license import License
 from mavedb.models.publication_identifier import PublicationIdentifier
 from mavedb.models.score_set import ScoreSet as ScoreSetDbModel
 from mavedb.models.score_set_publication_identifier import ScoreSetPublicationIdentifierAssociation
+from mavedb.models.user import User
 from mavedb.view_models.experiment import Experiment, ExperimentCreate
 from mavedb.view_models.orcid import OrcidUser
 from tests.helpers.constants import (
@@ -47,6 +55,7 @@ from tests.helpers.dependency_overrider import DependencyOverrider
 from tests.helpers.util.common import deepcamelize
 from tests.helpers.util.contributor import add_contributor
 from tests.helpers.util.experiment import create_experiment
+from tests.helpers.util.query_plan import captured_statements
 from tests.helpers.util.score_calibration import (
     create_test_score_calibration_in_score_set_via_client,
     publish_test_score_calibration_via_client,
@@ -1863,6 +1872,149 @@ def test_search_my_experiments(session, client, setup_router_db):
     response = client.post("/api/v1/me/experiments/search", json=search_payload)
     assert response.status_code == 200
     assert response.json()[0]["title"] == experiment["title"]
+
+
+def _seed_experiment(session, user, *, published=True):
+    """A minimal experiment owned by `user`, inserted directly so a test can build many."""
+    visibility = {"private": not published, "published_date": date.today() if published else None}
+    experiment = ExperimentDbModel(
+        experiment_set=ExperimentSetDbModel(extra_metadata={}, created_by=user, modified_by=user, **visibility),
+        title="Seeded",
+        short_description="Seeded",
+        abstract_text="Seeded",
+        method_text="Seeded",
+        extra_metadata={},
+        created_by=user,
+        modified_by=user,
+        **visibility,
+    )
+    session.add(experiment)
+    session.flush()
+    return experiment
+
+
+def _seed_score_set(session, experiment, user, *, published=True, supersedes=None):
+    score_set = ScoreSetDbModel(
+        title="Seeded",
+        short_description="Seeded",
+        abstract_text="Seeded",
+        method_text="Seeded",
+        extra_metadata={},
+        experiment=experiment,
+        licence_id=session.scalars(select(License.id)).first(),
+        superseded_score_set=supersedes,
+        created_by=user,
+        modified_by=user,
+        private=not published,
+        published_date=date.today() if published else None,
+    )
+    session.add(score_set)
+    session.flush()
+    return score_set
+
+
+def _seed_search_result(session, owner, stranger):
+    """An experiment with every relationship a search result reads, and a chain that crosses experiments and ends
+    in a stranger's draft, so each kind of related row grows with the number of results."""
+    contributor = Contributor(orcid_id=f"seeded-{uuid4()}", given_name="Seeded", family_name="Contributor")
+    publication = PublicationIdentifier(
+        identifier=str(uuid4()), db_name="PubMed", title="Seeded", abstract="Seeded", authors=[]
+    )
+    session.add_all([contributor, publication])
+    session.flush()
+
+    experiment, successor_experiment = _seed_experiment(session, owner), _seed_experiment(session, owner)
+    experiment.contributors = [contributor]
+    experiment.publication_identifier_associations = [
+        ExperimentPublicationIdentifierAssociation(
+            db_name=publication.db_name, identifier=publication.identifier, primary=True
+        )
+    ]
+    experiment.doi_identifiers = [ExperimentDoiIdentifier(identifier=f"10.1000/{uuid4()}")]
+    experiment.keyword_objs = [
+        ExperimentControlledKeywordAssociation(
+            controlled_keyword=ControlledKeyword(key=str(uuid4()), label="Seeded", special=False)
+        )
+    ]
+    first = _seed_score_set(session, experiment, owner)
+    second = _seed_score_set(session, successor_experiment, owner, supersedes=first)
+    draft = _seed_score_set(session, experiment, stranger, published=False, supersedes=second)
+    first.contributors = second.contributors = draft.contributors = [contributor]
+
+
+@pytest.mark.parametrize("path", ["/api/v1/experiments/search", "/api/v1/me/experiments/search"], ids=["all", "mine"])
+def test_search_experiments_more_results_runs_no_more_queries(session, client, setup_router_db, path):
+    owner = session.scalars(select(User).where(User.username == TEST_USER["username"])).one()
+    stranger = session.scalars(select(User).where(User.username == EXTRA_USER["username"])).one()
+
+    counts = []
+    for new_results in (2, 8):
+        for _ in range(new_results):
+            _seed_search_result(session, owner, stranger)
+        session.commit()
+        session.expunge_all()
+        owner, stranger = session.merge(owner), session.merge(stranger)
+
+        with captured_statements(session) as statements:
+            response = client.post(path, json={"published": True})
+        assert response.status_code == 200
+        counts.append((len(response.json()), len(statements)))
+
+    (few_results, few_statements), (many_results, many_statements) = counts
+    assert (few_results, many_results) == (4, 20)
+    assert many_statements <= few_statements
+
+
+def _search_urns_by_experiment(client, path):
+    response = client.post(path, json={"published": True})
+    assert response.status_code == 200
+    return {item["urn"]: item["scoreSetUrns"] for item in response.json()}
+
+
+@pytest.mark.parametrize("path", ["/api/v1/experiments/search", "/api/v1/me/experiments/search"], ids=["all", "mine"])
+def test_search_experiments_long_chain_lists_newest_version_under_its_own_experiment(
+    session, client, setup_router_db, path
+):
+    owner = session.scalars(select(User).where(User.username == TEST_USER["username"])).one()
+    experiment, successor_experiment = _seed_experiment(session, owner), _seed_experiment(session, owner)
+    first = _seed_score_set(session, experiment, owner)
+    second = _seed_score_set(session, experiment, owner, supersedes=first)
+    third = _seed_score_set(session, experiment, owner, supersedes=second)
+    latest = _seed_score_set(session, successor_experiment, owner, supersedes=third)
+    session.commit()
+
+    assert _search_urns_by_experiment(client, path) == {
+        experiment.urn: [],
+        successor_experiment.urn: [latest.urn],
+    }
+
+
+@pytest.mark.parametrize("path", ["/api/v1/experiments/search", "/api/v1/me/experiments/search"], ids=["all", "mine"])
+def test_search_experiments_unreadable_successor_lists_last_readable_version(session, client, setup_router_db, path):
+    owner = session.scalars(select(User).where(User.username == TEST_USER["username"])).one()
+    stranger = session.scalars(select(User).where(User.username == EXTRA_USER["username"])).one()
+    experiment = _seed_experiment(session, owner)
+    first = _seed_score_set(session, experiment, owner)
+    readable = _seed_score_set(session, experiment, owner, supersedes=first)
+    _seed_score_set(session, experiment, stranger, published=False, supersedes=readable)
+    session.commit()
+
+    assert _search_urns_by_experiment(client, path) == {experiment.urn: [readable.urn]}
+
+
+def test_search_my_experiments_contributor_sees_draft_beside_published_version(session, client, setup_router_db):
+    owner = session.scalars(select(User).where(User.username == TEST_USER["username"])).one()
+    stranger = session.scalars(select(User).where(User.username == EXTRA_USER["username"])).one()
+    experiment = _seed_experiment(session, owner)
+    published = _seed_score_set(session, experiment, owner)
+    draft = _seed_score_set(session, experiment, stranger, published=False, supersedes=published)
+    session.commit()
+    add_contributor(session, draft.urn, ScoreSetDbModel, TEST_USER["username"], "Test", "User")
+
+    assert _search_urns_by_experiment(client, "/api/v1/me/experiments/search") == {
+        experiment.urn: sorted([published.urn, draft.urn])
+    }
+    assert _search_urns_by_experiment(client, "/api/v1/experiments/search") == {experiment.urn: [published.urn]}
 
 
 def test_search_meta_analysis_experiment(session, data_provider, client, setup_router_db, data_files):

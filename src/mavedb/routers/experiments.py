@@ -13,7 +13,7 @@ from mavedb.lib.authorization import get_principal, require_current_user, requir
 from mavedb.lib.collections import readable_official_collections
 from mavedb.lib.contributors import find_or_create_contributor
 from mavedb.lib.exceptions import NonexistentOrcidUserError
-from mavedb.lib.experiments import enrich_experiment_with_num_score_sets
+from mavedb.lib.experiments import enrich_experiment_with_num_score_sets, short_experiment
 from mavedb.lib.experiments import search_experiments as _search_experiments
 from mavedb.lib.keywords import search_keyword
 from mavedb.lib.logging.context import logging_context, save_to_logging_context
@@ -127,7 +127,7 @@ def search_experiments(search: ExperimentsSearch, db: Session = Depends(deps.get
     search.published = True
 
     items = _search_experiments(db, None, search)
-    return [enrich_experiment_with_num_score_sets(exp, None) for exp in items]
+    return [short_experiment(exp, None) for exp in items]
 
 
 @router.post(
@@ -146,7 +146,7 @@ def search_my_experiments(
     Search experiments created by the current user..
     """
     items = _search_experiments(db, user_data.user, search)
-    return [enrich_experiment_with_num_score_sets(exp, user_data) for exp in items]
+    return [short_experiment(exp, user_data) for exp in items]
 
 
 @router.get(
