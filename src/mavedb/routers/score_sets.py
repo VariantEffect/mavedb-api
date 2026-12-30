@@ -955,7 +955,7 @@ def get_score_set_lean_variants(
             "content valid-time only — it never re-selects a score-set version. Defaults to current."
         ),
     ),
-    db: Session = Depends(deps.get_db),
+    db: Session = Depends(deps.get_streaming_db),
     user_data: Optional[UserData] = Depends(get_current_user),
 ) -> Any:
     """
@@ -1067,7 +1067,7 @@ def get_score_set_variant_details(
             "to current."
         ),
     ),
-    db: Session = Depends(deps.get_db),
+    db: Session = Depends(deps.get_streaming_db),
     user_data: Optional[UserData] = Depends(get_current_user),
 ) -> Any:
     """Download the score set's variant details — the whole-set streaming pair of the single-variant
@@ -1289,7 +1289,6 @@ def get_score_set_variants_csv(
     # Both: the deprecation notice (when a legacy parameter was used) and the resolved content-time,
     # so a CSV's as-of instant is a visible fact rather than something the caller has to remember.
     return _csv_file_response(
-        db,
         rows_to_build(score_set.num_variants, start, limit),
         chunks,
         headers={
@@ -1374,7 +1373,7 @@ def get_score_set_scores_csv(
         drop_unused_hgvs_columns_flag=drop_unused_hgvs_columns,
     )
     return _csv_file_response(
-        db, rows_to_build(score_set.num_variants, start, limit), chunks, headers=deprecated.response_headers
+        rows_to_build(score_set.num_variants, start, limit), chunks, headers=deprecated.response_headers
     )
 
 
@@ -1445,16 +1444,16 @@ def get_score_set_counts_csv(
         db, score_set, ["counts"], start=start, limit=limit, drop_unused_hgvs_columns_flag=drop_unused_hgvs_columns
     )
     return _csv_file_response(
-        db, rows_to_build(score_set.num_variants, start, limit), chunks, headers=deprecated.response_headers
+        rows_to_build(score_set.num_variants, start, limit), chunks, headers=deprecated.response_headers
     )
 
 
-def _csv_file_response(db: Session, rows: int, chunks: Iterator[str], headers: Mapping[str, str]) -> StreamingResponse:
+def _csv_file_response(rows: int, chunks: Iterator[str], headers: Mapping[str, str]) -> StreamingResponse:
     """Build a score set CSV from ``chunks`` into a temporary file under one of this process's CSV build slots,
     then send the file with its ``Content-Length``.
 
     The build finishes before this returns, so a failure is an error status rather than a body cut short. The
-    transaction ends with the build and the slot is released before the send, so a slow client holds neither.
+    slot is released with the build, and the route's session closes when it returns, so a slow client holds neither.
     A client that asks for gzip gets the body chunked without a length, since GZipMiddleware compresses it in
     pieces; a dropped connection still leaves the chunked body unterminated. Memory stays flat because
     ``chunks`` arrive a batch at a time; the file is unlinked on creation, so its space comes back when it
@@ -1465,8 +1464,6 @@ def _csv_file_response(db: Session, rows: int, chunks: Iterator[str], headers: M
         with csv_build_slot(rows):
             for chunk in chunks:
                 spool.write(chunk.encode())
-        # TODO(#1036): Drop once get_db's session ends when the route returns.
-        db.commit()
     except BaseException:
         spool.close()
         raise
@@ -1626,7 +1623,7 @@ def get_score_set_annotated_variants(
             "are as-of-invariant. Defaults to current."
         ),
     ),
-    db: Session = Depends(deps.get_db),
+    db: Session = Depends(deps.get_streaming_db),
     user_data: Optional[UserData] = Depends(get_current_user),
     principal: Principal = Depends(get_principal),
 ) -> Any:
@@ -1752,7 +1749,7 @@ def get_score_set_annotated_variants_functional_statement(
             "are as-of-invariant. Defaults to current."
         ),
     ),
-    db: Session = Depends(deps.get_db),
+    db: Session = Depends(deps.get_streaming_db),
     user_data: Optional[UserData] = Depends(get_current_user),
     principal: Principal = Depends(get_principal),
 ):
@@ -1875,7 +1872,7 @@ def get_score_set_annotated_variants_functional_study_result(
             "are as-of-invariant. Defaults to current."
         ),
     ),
-    db: Session = Depends(deps.get_db),
+    db: Session = Depends(deps.get_streaming_db),
     user_data: Optional[UserData] = Depends(get_current_user),
 ):
     """

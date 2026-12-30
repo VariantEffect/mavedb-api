@@ -11,6 +11,7 @@ from sqlalchemy.orm import configure_mappers
 from mavedb import __version__
 from mavedb.db.session import engine
 from mavedb.db.timeouts import SLOW_STATEMENT_SECONDS, apply_api_timeouts, observe_statements
+from mavedb.deps import release_db
 from mavedb.lib.exception_handlers import install_exception_handlers
 from mavedb.lib.middleware import CatchAllErrorMiddleware, RequestContextMiddleware
 from mavedb.lib.urn_redirects import forward_retired_urns
@@ -60,7 +61,8 @@ observe_statements(engine, SLOW_STATEMENT_SECONDS)
 
 # forward_retired_urns is applied to every route, so that one implementation forwards a read of a URN
 # publication has retired wherever that URN points: a record, or any of its sub-resources.
-app = FastAPI(dependencies=[Depends(forward_retired_urns)])
+# release_db covers every route too, so none holds its database connection while its response is sent unless it asks to.
+app = FastAPI(dependencies=[Depends(forward_retired_urns), Depends(release_db, scope="function")])
 # `add_middleware` inserts at the head of the stack, so the *first* call here is the innermost layer.
 # CatchAllErrorMiddleware must sit inside both CORSMiddleware and the context middleware: CORS has to
 # decorate the 500 it produces, and the correlation id it returns comes from the context.
