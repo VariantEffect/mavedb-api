@@ -6810,7 +6810,7 @@ def test_get_score_set_scores_csv_releases_the_build_slot_before_sending(
     assert all(slot_free_while_sending)
 
 
-def test_csv_file_response_build_failure_raises_before_responding_and_frees_the_slot(session, monkeypatch):
+def test_csv_file_response_build_failure_raises_before_responding_and_frees_the_slot(monkeypatch):
     slots = threading.BoundedSemaphore(1)
     monkeypatch.setattr(build_limiter, "_slots", slots)
     monkeypatch.setattr(build_limiter, "CSV_BUILD_MIN_ROWS", 1)
@@ -6820,7 +6820,7 @@ def test_csv_file_response_build_failure_raises_before_responding_and_frees_the_
         raise RuntimeError("the build failed partway")
 
     with pytest.raises(RuntimeError, match="the build failed partway"):
-        _csv_file_response(session, 2, failing_chunks(), headers={})
+        _csv_file_response(2, failing_chunks(), headers={})
 
     assert slots.acquire(blocking=False)
 

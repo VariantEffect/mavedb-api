@@ -3,8 +3,8 @@
 
 FastAPI runs ``async def`` endpoints and dependencies on the event loop, so one that uses the synchronous
 database session stalls every request on its process (#881, #950). These tests walk the app's routes and
-fail when an async endpoint or dependency takes a session from ``get_db``. A sync dependency that uses the
-session is fine: FastAPI runs it in the thread pool.
+fail when an async endpoint or dependency takes a session from ``get_db`` or ``get_streaming_db``. A sync
+dependency that uses the session is fine: FastAPI runs it in the thread pool.
 """
 
 import inspect
@@ -15,11 +15,13 @@ import pytest
 pytest.importorskip("fastapi")
 
 from fastapi.dependencies.models import Dependant
-from fastapi.routing import APIRoute
 
 from mavedb import deps
 from mavedb.routers import score_sets
 from mavedb.server_main import app
+from tests.helpers.util.routes import api_routes
+
+SESSION_DEPENDENCIES = (deps.get_db, deps.get_streaming_db)
 
 # These read the multipart form, which needs an await, and run everything after it in the thread pool.
 ASYNC_ENDPOINTS_ALLOWED_TO_USE_DB: set[Callable[..., Any]] = {
@@ -35,12 +37,8 @@ def _is_async(call: Any) -> bool:
     return inspect.iscoroutinefunction(getattr(call, "__call__", None))
 
 
-# The app has 161 routes; a walk that finds far fewer has stopped seeing them.
-MIN_EXPECTED_ROUTES = 150
-
-
 def _takes_db(dependant: Dependant) -> bool:
-    return any(sub.call is deps.get_db for sub in dependant.dependencies)
+    return any(sub.call in SESSION_DEPENDENCIES for sub in dependant.dependencies)
 
 
 def _async_dependencies_taking_db(dependant: Dependant) -> list[str]:
@@ -52,22 +50,9 @@ def _async_dependencies_taking_db(dependant: Dependant) -> list[str]:
     return found
 
 
-def _api_routes(routes: list[Any]) -> list[APIRoute]:
-    # FastAPI keeps each included router behind a wrapper instead of copying its routes into the app.
-    found = []
-    for route in routes:
-        included = getattr(route, "original_router", None)
-        if included is not None:
-            found.extend(_api_routes(included.routes))
-        elif isinstance(route, APIRoute):
-            found.append(route)
-    return found
-
-
 @pytest.mark.unit
 def test_app_routes_using_db_are_not_async():
-    routes = _api_routes(app.routes)
-    assert len(routes) >= MIN_EXPECTED_ROUTES, f"Found only {len(routes)} routes; the walk no longer sees them all"
+    routes = api_routes(app)
 
     offenders = []
     for route in routes:
@@ -86,7 +71,7 @@ def test_app_routes_using_db_are_not_async():
         for dependency in app.router.dependencies
         if _is_async(dependency.dependency)
         and any(
-            getattr(param.default, "dependency", None) is deps.get_db
+            getattr(param.default, "dependency", None) in SESSION_DEPENDENCIES
             for param in inspect.signature(dependency.dependency).parameters.values()
         )
     )
@@ -98,7 +83,7 @@ def test_app_routes_using_db_are_not_async():
 
 @pytest.mark.unit
 def test_async_endpoints_allowed_to_use_db_are_registered_async_and_use_db():
-    routes_by_endpoint = {route.endpoint: route for route in _api_routes(app.routes)}
+    routes_by_endpoint = {route.endpoint: route for route in api_routes(app)}
 
     for endpoint in ASYNC_ENDPOINTS_ALLOWED_TO_USE_DB:
         route = routes_by_endpoint.get(endpoint)
