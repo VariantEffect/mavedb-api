@@ -1695,8 +1695,9 @@ def test_experiment_does_not_list_successor_in_another_experiment(
     assert [score_set["urn"] for score_set in response.json()] == [published_urn]
 
     successor_db = session.scalars(select(ScoreSetDbModel).where(ScoreSetDbModel.urn == successor["urn"])).one()
-    successor_db.private = False
-    successor_db.published_date = date.today()
+    for record in (successor_db.experiment.experiment_set, successor_db.experiment, successor_db):
+        record.private = False
+        record.published_date = date.today()
     session.commit()
     assert listed_urns(experiment["urn"]) == []
     assert listed_urns(other_experiment["urn"]) == [successor["urn"]]
