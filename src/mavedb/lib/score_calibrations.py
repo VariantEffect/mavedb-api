@@ -1299,7 +1299,7 @@ def restore_calibration_variant_links(
     snapshots: Sequence[CalibrationVariantLinkSnapshot],
     updater: User,
 ) -> CalibrationVariantRelinkReport:
-    """Re-establish a score set's calibration variant references after its variants are recreated.
+    """Bring a score set's calibration variant references up to date after its variants are created.
 
     Each calibration is handled by the two mechanisms its references call for:
 
@@ -1325,10 +1325,10 @@ def restore_calibration_variant_links(
 
     Args:
         db: Database session.
-        score_set: The score set whose variants have just been recreated.
-        snapshots: Output of :func:`snapshot_calibration_variant_links`, taken before the delete. May
-            be empty while calibrations still need re-binning.
-        updater: The user who triggered the re-upload, recorded on the rows this relink touches.
+        score_set: The score set whose variants have just been created.
+        snapshots: Output of :func:`snapshot_calibration_variant_links`, taken before the delete. Empty
+            for a first upload, whose calibrations still need binning.
+        updater: The user who triggered the upload, recorded on the rows this relink touches.
 
     Returns:
         Counts of relinked, dropped and re-binned references, for the caller's job log.
