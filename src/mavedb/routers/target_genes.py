@@ -7,7 +7,8 @@ from mavedb import deps
 from mavedb.lib.authentication import get_current_user
 from mavedb.lib.authorization import require_current_user
 from mavedb.lib.permissions import Action, has_permission
-from mavedb.lib.score_sets import find_superseded_score_set_tail
+from mavedb.lib.permissions.score_set import ScoreSetViewer
+from mavedb.lib.score_sets import is_listable
 from mavedb.lib.target_genes import (
     search_target_genes as _search_target_genes,
 )
@@ -51,7 +52,8 @@ def search_my_target_genes(
     """
     items = _search_target_genes(db, user_data.user, search, 50)
 
-    return [i for i in items if i.score_set.superseding_score_set is None]
+    viewer = ScoreSetViewer(user_data)
+    return [i for i in items if is_listable(i.score_set, viewer)]
 
 
 @router.get(
@@ -75,12 +77,8 @@ def list_target_genes(
         .options(selectinload(TargetGene.score_set).selectinload(ScoreSet.superseding_score_set))
         .all()
     )
-    validated_items = []
-    for gene in items:
-        latest_score_set = find_superseded_score_set_tail(gene.score_set, Action.READ, user_data)
-        if latest_score_set and gene.score_set.urn == latest_score_set.urn:
-            validated_items.append(gene)
-    return sorted(validated_items, key=lambda i: i.name)
+    viewer = ScoreSetViewer(user_data)
+    return sorted((gene for gene in items if is_listable(gene.score_set, viewer)), key=lambda i: i.name)
 
 
 def _published_target_genes(db: Session) -> Query[TargetGene]:
@@ -159,9 +157,5 @@ def search_target_genes(
     Search target genes.
     """
     items = _search_target_genes(db, None, search, 50)
-    validated_items = []
-    for gene in items:
-        latest_score_set = find_superseded_score_set_tail(gene.score_set, Action.READ, user_data)
-        if latest_score_set and gene.score_set.urn == latest_score_set.urn:
-            validated_items.append(gene)
-    return sorted(validated_items, key=lambda i: i.name)
+    viewer = ScoreSetViewer(user_data)
+    return sorted((gene for gene in items if is_listable(gene.score_set, viewer)), key=lambda i: i.name)

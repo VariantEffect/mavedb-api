@@ -192,6 +192,13 @@ class ScoreSet(Base):
     # _updated_doi_identifiers: list[str] = None
 
     @property
+    def has_published_replacement(self) -> bool:
+        """Whether a published score set has replaced this one. A draft replacement doesn't count until it's
+        published, as for calibrations (see ``ScoreCalibration``), so until then this version is still current."""
+        successor = self.superseding_score_set
+        return successor is not None and not successor.private
+
+    @property
     def legacy_keywords(self) -> list[str]:
         # if self._updated_keywords:
         #     return self._updated_keywords

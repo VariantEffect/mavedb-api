@@ -6,9 +6,9 @@ from sqlalchemy.orm import Session
 
 from mavedb.lib.collections import readable_official_collections
 from mavedb.lib.logging.context import logging_context, save_to_logging_context
-from mavedb.lib.permissions import Action
+from mavedb.lib.permissions.score_set import ScoreSetViewer
 from mavedb.lib.publications import publication_author_name_contains
-from mavedb.lib.score_sets import find_superseded_score_set_tail
+from mavedb.lib.score_sets import listable_score_sets
 from mavedb.lib.types.authentication import UserData
 from mavedb.models.contributor import Contributor
 from mavedb.models.controlled_keyword import ControlledKeyword
@@ -151,28 +151,21 @@ def enrich_experiment_with_num_score_sets(
     item_update: Experiment, user_data: Optional[UserData]
 ) -> experiment.Experiment:
     """
-    Validate and update the number of score set in experiment. The superseded score set is excluded.
+    Validate and update the number of score set in experiment. Only the experiment's own score sets
+    without a published replacement are counted: a replacement in another experiment is listed there instead.
     Data structure: experiment{score_set_urns, num_score_sets}
 
     Also narrows the experiment's official collections to what the caller may read. Every route that returns
     an ``Experiment`` view model must build it here; serializing the ORM experiment directly lists every
     score set URN and every collection, private ones included.
     """
-    filter_superseded_score_set_tails = [
-        find_superseded_score_set_tail(score_set, Action.READ, user_data) for score_set in item_update.score_sets
-    ]
-    filtered_score_set_urns = sorted(
-        {
-            score_set.urn
-            for score_set in filter_superseded_score_set_tails
-            if score_set is not None and score_set.urn is not None
-        }
-    )
+    listed_score_sets = listable_score_sets(item_update.score_sets, ScoreSetViewer(user_data))
+    score_set_urns = sorted(score_set.urn for score_set in listed_score_sets if score_set.urn is not None)
 
     updated_experiment = experiment.Experiment.model_validate(item_update).copy(
         update={
-            "num_score_sets": len(filtered_score_set_urns),
-            "score_set_urns": filtered_score_set_urns,
+            "num_score_sets": len(score_set_urns),
+            "score_set_urns": score_set_urns,
             "official_collections": readable_official_collections(user_data, item_update.official_collections),
         }
     )

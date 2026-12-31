@@ -15,6 +15,7 @@ arq = pytest.importorskip("arq")
 cdot = pytest.importorskip("cdot")
 fastapi = pytest.importorskip("fastapi")
 
+from mavedb.lib.permissions.score_set import ScoreSetViewer
 from mavedb.lib.score_sets import (
     HGVSColumns,
     columns_for_dataset,
@@ -22,6 +23,8 @@ from mavedb.lib.score_sets import (
     create_variants_data,
     csv_data_to_df,
     fetch_score_set_search_filter_options,
+    is_listable,
+    listable_score_sets,
 )
 from mavedb.lib.types.authentication import UserData
 from mavedb.lib.validation.constants.general import (
@@ -42,6 +45,30 @@ from mavedb.models.variant import Variant
 from tests.helpers.constants import TEST_ACC_SCORESET, TEST_EXPERIMENT, TEST_SEQ_SCORESET, TEST_USER
 from tests.helpers.util.experiment import create_experiment
 from tests.helpers.util.score_set import create_seq_score_set
+
+
+@pytest.mark.parametrize(
+    "caller, state, replacement_state, expected",
+    [
+        ("anonymous", "published", None, True),
+        ("anonymous", "published", "published", False),
+        ("anonymous", "published", "private", True),
+        ("owner", "published", "private", True),
+        ("anonymous", "private", None, False),
+        ("anonymous", "private", "private", False),
+        ("anonymous", "private", "published", False),
+        ("owner", "private", "private", True),
+        ("owner", "private", "published", False),
+    ],
+)
+def test_is_listable_when_readable_without_published_replacement(caller, state, replacement_state, expected):
+    replacement = ScoreSet(private=replacement_state == "private", created_by_id=2) if replacement_state else None
+    score_set = ScoreSet(private=state == "private", created_by_id=2, superseding_score_set=replacement)
+    user_data = UserData(User(id=2, username="2222-2222-2222-222X"), []) if caller == "owner" else None
+    viewer = ScoreSetViewer(user_data)
+
+    assert is_listable(score_set, viewer) is expected
+    assert listable_score_sets([score_set], viewer) == ([score_set] if expected else [])
 
 
 def test_columns_for_dataset_no_dataset():
