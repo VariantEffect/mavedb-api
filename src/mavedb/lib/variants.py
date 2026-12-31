@@ -8,6 +8,20 @@ from mavedb.models.target_gene import TargetGene
 from mavedb.models.variant import Variant
 
 
+def coerce_score(value: Optional[Any]) -> Optional[float]:
+    """A stored ``score_data.score`` as a float, or ``None`` when it's null, a ``bool`` or not coercible.
+
+    Takes the decoded JSON value or its text, which is what a query that selects only the score gets.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def score_from_variant_data(data: Optional[Any]) -> Optional[float]:
     """The canonical numeric score in a variant's ``data`` JSONB (``score_data.score``), or ``None``.
 
@@ -25,14 +39,7 @@ def score_from_variant_data(data: Optional[Any]) -> Optional[float]:
     if not isinstance(score_data, dict):
         return None
 
-    value = score_data.get(REQUIRED_SCORE_COLUMN)
-    if value is None or isinstance(value, bool):
-        return None
-
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+    return coerce_score(score_data.get(REQUIRED_SCORE_COLUMN))
 
 
 def variant_score(variant: Variant) -> Optional[float]:
