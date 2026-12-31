@@ -81,6 +81,9 @@ class LeanVariantRecord:
     bridge into the annotation dimensions. ``mapped`` is the canonical :class:`MappedTriple`;
     ``assay_level`` names which of its slots is the measured one. Any field is ``None`` when its
     source is absent (an unmapped variant → null ``assay_level`` and an empty triple).
+
+    The lean route encodes these records without validating them through ``LeanVariant``, the view model that
+    publishes their schema (#915). ``tests/view_models/test_lean_variant.py`` fails if the two differ.
     """
 
     variant_urn: str
