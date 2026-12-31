@@ -27,7 +27,8 @@ from sqlalchemy import and_, select, true
 from sqlalchemy.orm import Session, aliased
 
 from mavedb.lib.hgvs import parse_simple_substitution
-from mavedb.lib.variants import score_from_variant_data
+from mavedb.lib.mave.constants import REQUIRED_SCORE_COLUMN, VARIANT_SCORE_DATA
+from mavedb.lib.variants import coerce_score
 from mavedb.models.allele import Allele
 from mavedb.models.enums.sequence_level import SequenceLevel
 from mavedb.models.mapping_record import MappingRecord
@@ -80,6 +81,9 @@ class LeanVariantRecord:
     bridge into the annotation dimensions. ``mapped`` is the canonical :class:`MappedTriple`;
     ``assay_level`` names which of its slots is the measured one. Any field is ``None`` when its
     source is absent (an unmapped variant → null ``assay_level`` and an empty triple).
+
+    The lean route encodes these records without validating them through ``LeanVariant``, the view model that
+    publishes their schema (#915). ``tests/view_models/test_lean_variant.py`` fails if the two differ.
     """
 
     variant_urn: str
@@ -195,7 +199,8 @@ def get_lean_score_set_variants(
     statement = (
         select(
             Variant.urn,
-            Variant.data,
+            # Only the score (#915): decoding all of ``data`` for every row would be a large share of the view's cost.
+            Variant.data[VARIANT_SCORE_DATA][REQUIRED_SCORE_COLUMN].astext.label("score"),
             Variant.hgvs_nt,
             Variant.hgvs_pro,
             Variant.hgvs_splice,
@@ -220,7 +225,7 @@ def get_lean_score_set_variants(
         yield [
             LeanVariantRecord(
                 variant_urn=row.urn,
-                score=score_from_variant_data(row.data),
+                score=coerce_score(row.score),
                 consequence=row.functional_consequence,
                 clingen_allele_id=row.clingen_allele_id,
                 assay_level_digest=row.vrs_digest,

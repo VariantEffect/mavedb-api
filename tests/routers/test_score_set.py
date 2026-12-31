@@ -16,6 +16,7 @@ import jsonschema
 import pandas as pd
 import pytest
 from humps import camelize
+from pydantic import TypeAdapter
 from sqlalchemy import insert, select, text
 
 arq = pytest.importorskip("arq")
@@ -50,7 +51,6 @@ from mavedb.models.score_calibration import ScoreCalibration as ScoreCalibration
 from mavedb.models.score_set import ScoreSet as ScoreSetDbModel
 from mavedb.models.variant import Variant as VariantDbModel
 from mavedb.routers.score_sets import (
-    _LEAN_VARIANTS,
     _annotation_stream_record,
     _csv_file_response,
     _existing_variant_dataframe,
@@ -6388,6 +6388,10 @@ def test_cannot_fetch_gnomad_variants_for_score_set_when_none_exist(
     )
 
 
+_LEAN_VARIANTS = TypeAdapter(list[LeanVariant])
+"""The published schema, which the lean route's own encoding must match."""
+
+
 def _seed_lean_mapping(session, variant_urn):
     """Give one variant a live coding-measured mapping record (with an assay-level HGVS) whose
     authoritative allele carries a digest + ClinGen id + a live VEP consequence, plus its canonical
@@ -6604,6 +6608,54 @@ def test_get_lean_variants_streamed_body_is_byte_identical_to_one_encoded_list(
     assert response.headers["x-as-of"] == "current"
     assert len(records) == count
     assert response.content == expected
+
+
+@pytest.mark.parametrize("assay_level", ["cdna", "protein", None], ids=["nucleotide", "protein", "unmapped"])
+def test_get_lean_variants_encodes_every_row_as_the_view_model_does(client, session, setup_router_db, assay_level):
+    experiment = create_experiment(client)
+    score_set = create_seq_score_set(client, experiment["urn"])
+    score_set_db = session.scalars(select(ScoreSetDbModel).where(ScoreSetDbModel.urn == score_set["urn"])).one()
+    scores = [-2.3, 0, 1e22, "1.5", "nan", "inf", "NA", True, None]
+    session.add_all(
+        VariantDbModel(
+            urn=f"{score_set['urn']}#{n}",
+            score_set_id=score_set_db.id,
+            data={"score_data": {"score": score}, "count_data": {}},
+            hgvs_nt=f"c.{n}A>T" if assay_level != "protein" else None,
+            hgvs_pro=f"p.Thr{n}Ser",
+            hgvs_splice="",
+        )
+        for n, score in enumerate(scores, start=1)
+    )
+    session.commit()
+    if assay_level == "cdna":
+        _seed_lean_mapping(session, f"{score_set['urn']}#1")
+    elif assay_level == "protein":
+        seed_mapping_record(
+            session,
+            f"{score_set['urn']}#1",
+            assay_level="protein",
+            hgvs_assay_level="NP_000537.3:p.Ala406Thr",
+            alleles=[
+                AlleleSpec(
+                    digest="prot-digest",
+                    level="protein",
+                    is_authoritative=True,
+                    clingen_allele_id="PA123",
+                    vep_consequence="missense_variant",
+                    group=GroupSpec(hgvs_p="NP_000537.3:p.Ala406Thr"),
+                )
+            ],
+        )
+
+    response = client.get(f"/api/v1/score-sets/{score_set['urn']}/variants")
+
+    records = [r for batch in get_lean_score_set_variants(session, score_set_db) for r in batch]
+    variants = _LEAN_VARIANTS.validate_python(records, from_attributes=True)
+    assert response.status_code == 200
+    assert len(variants) == len(scores)
+    assert variants[0].assay_level == assay_level
+    assert response.content == _LEAN_VARIANTS.dump_json(variants, by_alias=True, exclude_none=True)
 
 
 def test_get_lean_variants_empty_score_set_streams_an_empty_array(client, session, setup_router_db):

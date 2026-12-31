@@ -16,6 +16,7 @@ import pytest
 pytest.importorskip("psycopg2")
 
 from mavedb.lib.score_set_variants import HgvsField, MappedTriple, get_lean_score_set_variants
+from mavedb.lib.variants import score_from_variant_data
 from mavedb.models.allele import Allele
 from mavedb.models.mapping_record import MappingRecord
 from mavedb.models.mapping_record_allele import MappingRecordAllele
@@ -299,6 +300,37 @@ def test_unmapped_variant_has_null_mapped_fields(session, setup_lib_db_with_scor
     assert record_out.assay_level_digest is None
     assert record_out.assay_level is None
     assert record_out.mapped == MappedTriple()  # empty triple — no slots populated
+
+
+@pytest.mark.integration
+def test_scores_match_score_from_variant_data_for_any_stored_shape(session, setup_lib_db_with_score_set):
+    """The view reads only the score's text in SQL, which must agree with reading the whole ``data`` column."""
+    score_set = setup_lib_db_with_score_set
+    cases = [
+        ({"score_data": {"score": -2.3}}, -2.3),
+        ({"score_data": {"score": 0}}, 0.0),
+        ({"score_data": {"score": 0.1 + 0.2}}, 0.1 + 0.2),
+        ({"score_data": {"score": 1e-300}}, 1e-300),
+        ({"score_data": {"score": "1.5"}}, 1.5),
+        ({"score_data": {"score": "NA"}}, None),
+        ({"score_data": {"score": ""}}, None),
+        ({"score_data": {"score": True}}, None),
+        ({"score_data": {"score": False}}, None),
+        ({"score_data": {"score": None}}, None),
+        ({"score_data": {"score": [1]}}, None),
+        ({"score_data": {}}, None),
+        ({"score_data": "1.5"}, None),
+        ({"count_data": {"score": 1}}, None),
+        ([], None),
+    ]
+    for n, (data, _) in enumerate(cases, start=1):
+        _variant(session, score_set, n).data = data
+    session.commit()
+
+    scores = [record.score for record in _lean(session, score_set)]
+
+    assert scores == [expected for _, expected in cases]
+    assert scores == [score_from_variant_data(data) for data, _ in cases]
 
 
 @pytest.mark.integration

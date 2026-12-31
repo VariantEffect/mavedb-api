@@ -1,6 +1,7 @@
 import pytest
 
 from mavedb.lib.variants import (
+    coerce_score,
     get_hgvs_from_post_mapped,
     get_id_from_post_mapped,
     hgvs_from_vrs_allele,
@@ -38,6 +39,14 @@ from tests.helpers.constants import (
 )
 def test_score_from_variant_data(data, expected):
     assert score_from_variant_data(data) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("-2.3", -2.3), ("0", 0.0), ("1.5", 1.5), ("true", None), ("NA", None), ("", None), ("[1]", None), (None, None)],
+)
+def test_coerce_score_from_json_text(value, expected):
+    assert coerce_score(value) == expected
 
 
 ### Tests for hgvs_from_vrs_allele function ###

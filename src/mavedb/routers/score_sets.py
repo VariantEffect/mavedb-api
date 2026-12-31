@@ -19,7 +19,8 @@ from fastapi.exceptions import HTTPException, RequestValidationError
 from fastapi.responses import StreamingResponse
 from ga4gh.va_spec.acmg_2015 import VariantPathogenicityStatement
 from ga4gh.va_spec.base.core import ExperimentalVariantFunctionalImpactStudyResult, Statement
-from pydantic import TypeAdapter, ValidationError
+from humps import camelize
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError, MultipleResultsFound
 from sqlalchemy.orm import Session
@@ -145,8 +146,9 @@ _SPOOL_READ_BYTES = 1024 * 1024
 
 SCORE_SET_SEARCH_MAX_LIMIT = 100
 
-_LEAN_VARIANT = TypeAdapter(LeanVariant)
-_LEAN_VARIANTS = TypeAdapter(List[LeanVariant])
+_LEAN_VARIANT_RECORDS = TypeAdapter(List[LeanVariantRecord], config=ConfigDict(alias_generator=camelize))
+"""Encodes lean records under the names ``LeanVariant`` gives them."""
+
 SCORE_SET_SEARCH_MAX_PUBLICATION_IDENTIFIERS = 40
 
 
@@ -988,11 +990,11 @@ def get_score_set_lean_variants(
     )
 
 
-def _stream_lean_variants(batches: Iterable[Sequence[LeanVariantRecord]]) -> Iterator[bytes]:
+def _stream_lean_variants(batches: Iterable[list[LeanVariantRecord]]) -> Iterator[bytes]:
     """Encode ``batches`` as one JSON array, a chunk per batch, and log how long sending it took.
 
-    Validating and encoding every row is most of the lean view's CPU, so it happens here as the response is sent,
-    rather than in ``response_model`` after the whole set is built.
+    The records are encoded as they are: validating each one through ``LeanVariant`` first was the largest part of
+    the lean view's CPU (see #915). Tests hold the output to ``LeanVariant``'s instead.
     """
     # The request log's duration ends when the route returns, before the stream is sent.
     start = time.monotonic_ns()
@@ -1000,10 +1002,8 @@ def _stream_lean_variants(batches: Iterable[Sequence[LeanVariantRecord]]) -> Ite
         # TODO(#964): Serve NDJSON instead of writing the array by hand. The array keeps the response identical to the
         # unstreamed one, so this could ship as a patch; NDJSON changes the format and needs a matching ui change.
         yield from stream_json_array(
-            [
-                _LEAN_VARIANT.dump_json(variant, by_alias=True, exclude_none=True)
-                for variant in _LEAN_VARIANTS.validate_python(batch, from_attributes=True)
-            ]
+            # The batch's array without its brackets: its records, already joined by commas.
+            [_LEAN_VARIANT_RECORDS.dump_json(batch, by_alias=True, exclude_none=True)[1:-1]]
             for batch in batches
         )
     finally:
