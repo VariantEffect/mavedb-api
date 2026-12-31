@@ -8,7 +8,10 @@ import math
 from datetime import date, timedelta
 from unittest.mock import ANY, call, patch
 
+from sqlalchemy.orm import Session
+
 from mavedb.lib.mondo import get_generic_disease_term
+from mavedb.lib.score_calibrations import create_functional_classification
 from mavedb.models.annotation_status import AnnotationStatus
 from mavedb.models.calibration_control import CalibrationControl
 from mavedb.models.enums.annotation_type import AnnotationType
@@ -22,7 +25,10 @@ from mavedb.models.mapping_record import MappingRecord
 from mavedb.models.pipeline import Pipeline
 from mavedb.models.score_calibration import ScoreCalibration
 from mavedb.models.score_calibration_functional_classification import ScoreCalibrationFunctionalClassification
+from mavedb.models.score_set import ScoreSet
+from mavedb.models.user import User
 from mavedb.models.variant import Variant
+from mavedb.view_models.score_calibration import FunctionalClassificationCreate
 from mavedb.worker.jobs.variant_processing.creation import create_variants_for_score_set
 from mavedb.worker.lib.managers.job_manager import JobManager
 
@@ -1370,7 +1376,42 @@ async def _run_creation_job(mock_worker_ctx, mock_s3_client, job_run, scores_df,
             side_effect=[scores_df, counts_df],
         ),
     ):
-        await create_variants_for_score_set(mock_worker_ctx, job_run.id)
+        return await create_variants_for_score_set(mock_worker_ctx, job_run.id)
+
+
+def _save_range_based_classes(session, score_set, user):
+    """Save a two-class calibration through the helper that assigns members at save time."""
+    calibration = _make_calibration(session, score_set, user)
+    normal, abnormal = (
+        create_functional_classification(session, classification, containing_calibration=calibration)
+        for classification in (
+            FunctionalClassificationCreate(
+                label="Normal function",
+                functional_classification="normal",
+                range=[0.0, None],
+                inclusive_lower_bound=True,
+            ),
+            FunctionalClassificationCreate(
+                label="Abnormal function",
+                functional_classification="abnormal",
+                range=[None, 0.0],
+                inclusive_lower_bound=False,
+                inclusive_upper_bound=False,
+            ),
+        )
+    )
+    session.add_all([normal, abnormal])
+    session.commit()
+
+    assert normal.variants == []
+    assert abnormal.variants == []
+    return normal.id, abnormal.id
+
+
+def _class_members(session, classification_id):
+    session.expire_all()
+    classification = session.get(ScoreCalibrationFunctionalClassification, classification_id)
+    return {variant.hgvs_nt for variant in classification.variants}
 
 
 @pytest.mark.integration
@@ -1785,3 +1826,121 @@ class TestCreateVariantsForScoreSetCalibrationRelinking:
         assert sample_score_set.num_variants == sample_score_dataframe.shape[0]
         # The relink path stays out of the way entirely when there is nothing to relink.
         assert "calibration_controls_relinked" not in recorded_context
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+class TestCreateVariantsForScoreSetFillsEarlierCalibrations:
+    """Uploads to a score set that has range-based calibrations but no variants yet (#1090)."""
+
+    async def test_create_variants_for_score_set_calibration_saved_before_first_upload_fills_classes(
+        self,
+        session,
+        with_independent_processing_runs,
+        with_populated_domain_data,
+        mock_worker_ctx,
+        mock_s3_client,
+        sample_score_dataframe,
+        sample_count_dataframe,
+        sample_score_set,
+        sample_user,
+        sample_independent_variant_creation_run,
+    ):
+        normal_id, abnormal_id = _save_range_based_classes(session, sample_score_set, sample_user)
+
+        outcome = await _run_creation_job(
+            mock_worker_ctx,
+            mock_s3_client,
+            sample_independent_variant_creation_run,
+            sample_score_dataframe,
+            sample_count_dataframe,
+        )
+
+        assert outcome.status == JobStatus.SUCCEEDED
+        # Sample scores: c.1A>T 0.3, c.2T>A 0.0, c.3G>C -1.65, c.4C>G unscored.
+        assert _class_members(session, normal_id) == {"c.1A>T", "c.2T>A"}
+        assert _class_members(session, abnormal_id) == {"c.3G>C"}
+
+    async def test_create_variants_for_score_set_calibration_saved_while_job_queued_fills_classes(
+        self,
+        session,
+        with_independent_processing_runs,
+        with_populated_domain_data,
+        mock_worker_ctx,
+        mock_s3_client,
+        sample_score_dataframe,
+        sample_count_dataframe,
+        sample_score_set,
+        sample_user,
+        sample_independent_variant_creation_run,
+    ):
+        # The upload has been accepted and its job is waiting for a worker.
+        sample_score_set.processing_state = ProcessingState.processing
+        session.commit()
+        assert sample_independent_variant_creation_run.status == JobStatus.PENDING
+        assert sample_score_set.score_calibrations == []
+
+        # A separate session, as a request would use, so the job has to look up the calibration itself.
+        with Session(session.get_bind()) as request_session:
+            normal_id, abnormal_id = _save_range_based_classes(
+                request_session,
+                request_session.get(ScoreSet, sample_score_set.id),
+                request_session.get(User, sample_user.id),
+            )
+
+        outcome = await _run_creation_job(
+            mock_worker_ctx,
+            mock_s3_client,
+            sample_independent_variant_creation_run,
+            sample_score_dataframe,
+            sample_count_dataframe,
+        )
+
+        assert outcome.status == JobStatus.SUCCEEDED
+        # Sample scores: c.1A>T 0.3, c.2T>A 0.0, c.3G>C -1.65, c.4C>G unscored.
+        assert _class_members(session, normal_id) == {"c.1A>T", "c.2T>A"}
+        assert _class_members(session, abnormal_id) == {"c.3G>C"}
+
+    async def test_create_variants_for_score_set_upload_after_failed_first_upload_fills_classes(
+        self,
+        session,
+        with_independent_processing_runs,
+        with_populated_domain_data,
+        mock_worker_ctx,
+        mock_s3_client,
+        sample_score_dataframe,
+        sample_count_dataframe,
+        sample_score_set,
+        sample_user,
+        sample_independent_variant_creation_run,
+    ):
+        normal_id, abnormal_id = _save_range_based_classes(session, sample_score_set, sample_user)
+
+        invalid_scores = sample_score_dataframe.copy()
+        invalid_scores["hgvs_nt"] = "not a variant"
+        failed_outcome = await _run_creation_job(
+            mock_worker_ctx,
+            mock_s3_client,
+            sample_independent_variant_creation_run,
+            invalid_scores,
+            sample_count_dataframe.copy(),
+        )
+
+        assert failed_outcome.status == JobStatus.FAILED
+        assert _variants_by_hgvs_nt(session, sample_score_set) == {}
+        assert _class_members(session, normal_id) == set()
+
+        sample_independent_variant_creation_run.status = JobStatus.PENDING
+        session.commit()
+        outcome = await _run_creation_job(
+            mock_worker_ctx,
+            mock_s3_client,
+            sample_independent_variant_creation_run,
+            sample_score_dataframe,
+            sample_count_dataframe,
+        )
+
+        assert outcome.status == JobStatus.SUCCEEDED
+        # Sample scores: c.1A>T 0.3, c.2T>A 0.0, c.3G>C -1.65, c.4C>G unscored.
+        assert _class_members(session, normal_id) == {"c.1A>T", "c.2T>A"}
+        assert _class_members(session, abnormal_id) == {"c.3G>C"}

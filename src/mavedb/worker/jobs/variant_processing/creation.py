@@ -191,7 +191,6 @@ async def create_variants_for_score_set(ctx: dict, job_id: int, job_manager: Job
 
         # Delete variants after validation occurs so we don't overwrite them in the case of a bad update.
         calibration_link_snapshot: list[CalibrationVariantLinkSnapshot] = []
-        relink_calibrations = False
         if score_set.variants:
             existing_variants = job_manager.db.scalars(
                 select(Variant.id).where(Variant.score_set_id == score_set.id)
@@ -201,7 +200,6 @@ async def create_variants_for_score_set(ctx: dict, job_id: int, job_manager: Job
             # without an ON DELETE action, so the variant delete below fails outright while those
             # links stand. Record what the new upload cannot regenerate, clear the links, and
             # re-establish them once the new variants exist.
-            relink_calibrations = bool(score_set.score_calibrations)
             calibration_link_snapshot = snapshot_calibration_variant_links(job_manager.db, score_set)
             job_manager.db.execute(
                 delete(CalibrationControl).where(CalibrationControl.variant_id.in_(existing_variants))
@@ -229,10 +227,9 @@ async def create_variants_for_score_set(ctx: dict, job_id: int, job_manager: Job
         score_set.score_distribution = summarize_variant_data(variant["data"] for variant in variants_data)
         create_variants(job_manager.db, score_set, variants_data)
 
-        # Scoped to the replacement path above: only links the delete broke need re-establishing, so a
-        # first upload leaves calibrations alone. An empty snapshot is not the same as nothing to do,
-        # though, since range-based bins are recomputed from the new scores rather than remembered.
-        if relink_calibrations:
+        # Not scoped to the replacement path above: a calibration saved before the score set had any
+        # variants has empty range-based bins, and this is the only thing that fills them (#1090).
+        if score_set.score_calibrations:
             # The new variants need ids and scores on record before anything can point at them.
             job_manager.db.flush()
 
@@ -242,7 +239,7 @@ async def create_variants_for_score_set(ctx: dict, job_id: int, job_manager: Job
             job_manager.save_to_context(relink_report.to_dict())
 
             logger.info(
-                msg="Re-established calibration variant references against the newly created variants.",
+                msg="Updated calibration variant references against the newly created variants.",
                 extra=job_manager.logging_context(),
             )
 
