@@ -93,6 +93,7 @@ class Experiment(Base):
         "Contributor",
         secondary=experiments_contributors_association_table,
         backref="experiments",
+        order_by=Contributor.id,
     )
     keyword_objs: Mapped[list["ExperimentControlledKeywordAssociation"]] = relationship(
         back_populates="experiment", cascade="all, delete-orphan"

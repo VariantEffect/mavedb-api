@@ -2,7 +2,8 @@ import logging
 from typing import Optional
 
 from sqlalchemy import ColumnElement, and_, func, not_, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only, selectinload
+from sqlalchemy.orm.interfaces import ORMOption
 
 from mavedb.lib.collections import readable_official_collections
 from mavedb.lib.logging.context import logging_context, save_to_logging_context
@@ -16,6 +17,7 @@ from mavedb.models.experiment import Experiment
 from mavedb.models.experiment_controlled_keyword import (
     ExperimentControlledKeywordAssociation,
 )
+from mavedb.models.experiment_publication_identifier import ExperimentPublicationIdentifierAssociation
 from mavedb.models.publication_identifier import PublicationIdentifier
 from mavedb.models.score_set import ScoreSet
 from mavedb.models.user import User
@@ -35,6 +37,28 @@ def _score_set_visible_to(user: Optional[User]) -> ColumnElement[bool]:
         ScoreSet.created_by_id == user.id,
         ScoreSet.contributors.any(Contributor.orcid_id == user.username),
     )
+
+
+def _short_experiment_loader_options() -> list[ORMOption]:
+    """Load everything ``short_experiment`` reads in batches, instead of several queries per experiment."""
+    return [
+        selectinload(Experiment.experiment_set),
+        selectinload(Experiment.created_by),
+        selectinload(Experiment.modified_by),
+        selectinload(Experiment.contributors),
+        selectinload(Experiment.doi_identifiers),
+        selectinload(Experiment.raw_read_identifiers),
+        selectinload(Experiment.keyword_objs).selectinload(ExperimentControlledKeywordAssociation.controlled_keyword),
+        selectinload(Experiment.publication_identifier_associations).selectinload(
+            ExperimentPublicationIdentifierAssociation.publication
+        ),
+        # Only what is_listable reads: the caller's access to each score set, and whether its replacement is published.
+        selectinload(Experiment.score_sets).options(
+            load_only(ScoreSet.urn, ScoreSet.private, ScoreSet.created_by_id, ScoreSet.experiment_id),
+            selectinload(ScoreSet.contributors),
+            selectinload(ScoreSet.superseding_score_set).load_only(ScoreSet.private, ScoreSet.published_date),
+        ),
+    ]
 
 
 def search_experiments(
@@ -134,7 +158,9 @@ def search_experiments(
         else:
             query = query.filter(Experiment.score_sets.any(ScoreSet.meta_analyzes_score_sets.any()))
 
-    items: list[Experiment] = query.order_by(Experiment.urn, Experiment.title).all()
+    items: list[Experiment] = (
+        query.options(*_short_experiment_loader_options()).order_by(Experiment.urn, Experiment.title).all()
+    )
     if not items:
         items = []
 
@@ -145,6 +171,23 @@ def search_experiments(
     )
 
     return items
+
+
+def _listed_score_set_urns(item: Experiment, user_data: Optional[UserData]) -> list[str]:
+    listed_score_sets = listable_score_sets(item.score_sets, ScoreSetViewer(user_data))
+    return sorted(score_set.urn for score_set in listed_score_sets if score_set.urn is not None)
+
+
+def short_experiment(item: Experiment, user_data: Optional[UserData]) -> experiment.ShortExperiment:
+    """
+    Build an experiment search result, listing only the score sets the caller may read.
+
+    Every route that returns a ``ShortExperiment`` must build it here; serializing the ORM experiment directly
+    lists private score set URNs.
+    """
+    return experiment.ShortExperiment.model_validate(item).model_copy(
+        update={"score_set_urns": _listed_score_set_urns(item, user_data)}
+    )
 
 
 def enrich_experiment_with_num_score_sets(
@@ -159,8 +202,7 @@ def enrich_experiment_with_num_score_sets(
     an ``Experiment`` view model must build it here; serializing the ORM experiment directly lists every
     score set URN and every collection, private ones included.
     """
-    listed_score_sets = listable_score_sets(item_update.score_sets, ScoreSetViewer(user_data))
-    score_set_urns = sorted(score_set.urn for score_set in listed_score_sets if score_set.urn is not None)
+    score_set_urns = _listed_score_set_urns(item_update, user_data)
 
     updated_experiment = experiment.Experiment.model_validate(item_update).copy(
         update={
